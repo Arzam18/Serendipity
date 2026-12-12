@@ -44,8 +44,13 @@ bool Network::load(const std::string& path,std::string& error) {
         if(!in){error="Cannot open NNUE network: "+filename;return false;}
         file.assign(std::istreambuf_iterator<char>(in),{});data=file.data();size=file.size();
     }
-    if(size!=NET_BYTES) {
-        std::ostringstream s;s<<"NNUE size mismatch: expected "<<NET_BYTES<<" bytes, got "<<size;
+    // Match the original Java loader: it reads the serialized tensors in order
+    // and closes the stream without requiring EOF. Some official network files
+    // therefore contain trailing bytes after the model payload. Only the first
+    // NET_BYTES bytes are model data; any trailing bytes are intentionally ignored.
+    if(size<NET_BYTES) {
+        std::ostringstream s;s<<"NNUE file too small: expected at least "<<NET_BYTES
+                              <<" model bytes, got "<<size;
         error=s.str();return false;
     }
     size_t off=0;
