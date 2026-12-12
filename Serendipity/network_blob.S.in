@@ -1,0 +1,10 @@
+.section .rodata
+.balign 16
+.global serendipity_nnue_start
+.type serendipity_nnue_start, %object
+serendipity_nnue_start:
+.incbin "@SERENDIPITY_NET_ABS@"
+.global serendipity_nnue_end
+.type serendipity_nnue_end, %object
+serendipity_nnue_end:
+.section .note.GNU-stack,"",%progbits
