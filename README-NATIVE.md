@@ -1,6 +1,6 @@
 # Serendipity — native C++ port
 
-This repository retains the original Java project unchanged. The native port is isolated in the flat `serendipity/` directory, with no nested source directories.
+This repository retains the original Java project unchanged. The native C++ files are grouped flat in the existing `Serendipity/` project directory beside the original Maven/Java tree. The Java sources remain unchanged. CMake also accepts a lowercase `serendipity/` directory or a flat source layout.
 
 ## Native implementation
 

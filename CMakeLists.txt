@@ -6,21 +6,34 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(NNUE_FILE "" CACHE FILEPATH "Official Serendipity net2.nnue network to embed")
 
-# Support both supported repository layouts:
-#   1) repository root/CMakeLists.txt + repository root/serendipity/*.cpp
-#   2) CMakeLists.txt placed directly beside main.cpp/chess.cpp/nnue.cpp/search.cpp
-set(SERENDIPITY_NATIVE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/serendipity")
-if(NOT EXISTS "${SERENDIPITY_NATIVE_DIR}/main.cpp")
-    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/main.cpp"
-       AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/engine.hpp")
-        set(SERENDIPITY_NATIVE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
-    else()
-        message(FATAL_ERROR
-            "Cannot locate Serendipity native sources. Expected main.cpp and engine.hpp in either "
-            "'${CMAKE_CURRENT_SOURCE_DIR}/serendipity/' or '${CMAKE_CURRENT_SOURCE_DIR}/'. "
-            "Upload the complete native serendipity source folder, preserving its files.")
+# Locate the native source directory. The repository currently stores the
+# native files beside the original Maven/Java project under `Serendipity/`
+# (capital S). Also accept the lowercase folder and a flat source layout so
+# that case-sensitive Linux runners and local builds behave consistently.
+set(SERENDIPITY_NATIVE_DIR "")
+foreach(_candidate
+    "${CMAKE_CURRENT_SOURCE_DIR}/Serendipity"
+    "${CMAKE_CURRENT_SOURCE_DIR}/serendipity"
+    "${CMAKE_CURRENT_SOURCE_DIR}")
+    if(EXISTS "${_candidate}/main.cpp"
+       AND EXISTS "${_candidate}/engine.hpp"
+       AND EXISTS "${_candidate}/chess.cpp"
+       AND EXISTS "${_candidate}/nnue.cpp"
+       AND EXISTS "${_candidate}/search.cpp")
+        set(SERENDIPITY_NATIVE_DIR "${_candidate}")
+        break()
     endif()
+endforeach()
+
+if(NOT SERENDIPITY_NATIVE_DIR)
+    message(FATAL_ERROR
+        "Cannot locate Serendipity native sources. Checked these locations: "
+        "'${CMAKE_CURRENT_SOURCE_DIR}/Serendipity/', "
+        "'${CMAKE_CURRENT_SOURCE_DIR}/serendipity/', and "
+        "'${CMAKE_CURRENT_SOURCE_DIR}/'. Required files: main.cpp, engine.hpp, "
+        "chess.cpp, nnue.cpp, and search.cpp.")
 endif()
+message(STATUS "Serendipity native sources: ${SERENDIPITY_NATIVE_DIR}")
 
 add_executable(serendipity
     "${SERENDIPITY_NATIVE_DIR}/main.cpp"
