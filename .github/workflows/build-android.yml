@@ -1,0 +1,88 @@
+name: Build Serendipity Android ARM64 NEON
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  ANDROID_NDK_VERSION: '27.2.12479018'
+  NNUE_BYTES: '16567312'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Android SDK and NDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools ndk;27.2.12479018'
+
+      - name: Set up CMake and Ninja
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build curl
+
+      - name: Validate native move generation on host
+        run: |
+          cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-host --parallel 2
+          ./build-host/serendipity --selftest
+
+      - name: Download official Serendipity NNUE
+        run: |
+          set -euo pipefail
+          mkdir -p build-deps
+          curl --fail --location --retry 3 --retry-delay 2 \
+            'https://raw.githubusercontent.com/xu-shawn/Serendipity-Networks/main/net2.nnue' \
+            --output build-deps/net2.nnue
+          actual="$(wc -c < build-deps/net2.nnue | tr -d ' ')"
+          test "$actual" = "$NNUE_BYTES"
+          echo "Official net2.nnue size verified: $actual bytes"
+
+      - name: Configure Android ARM64
+        run: |
+          set -euo pipefail
+          NDK_PATH="$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION"
+          test -f "$NDK_PATH/build/cmake/android.toolchain.cmake"
+          cmake -S . -B build-android -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK_PATH/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-24 \
+            -DANDROID_STL=c++_static \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DNNUE_FILE="$PWD/build-deps/net2.nnue"
+
+      - name: Build Android engine
+        run: cmake --build build-android --parallel 2
+
+      - name: Verify Android ELF and NEON code
+        run: |
+          set -euo pipefail
+          ENGINE=build-android/serendipity
+          NDK_BIN="$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          file "$ENGINE"
+          "$NDK_BIN/llvm-readelf" -h "$ENGINE" | grep -q 'AArch64'
+          "$NDK_BIN/llvm-readelf" -h "$ENGINE" | grep -q 'DYN (Position-Independent Executable file)'
+          if "$NDK_BIN/llvm-readelf" -d "$ENGINE" | grep -q 'libc++_shared.so'; then
+            echo 'Unexpected libc++_shared.so dependency' >&2
+            exit 1
+          fi
+          "$NDK_BIN/llvm-objdump" -d "$ENGINE" > build-android/disassembly.txt
+          grep -Eq '\b(smax|smin)\b' build-android/disassembly.txt
+          test "$(stat -c%s "$ENGINE")" -gt "$NNUE_BYTES"
+          sha256sum "$ENGINE"
+
+      - name: Upload Android engine
+        uses: actions/upload-artifact@v4
+        with:
+          name: Serendipity-Android-ARM64-NEON
+          if-no-files-found: error
+          path: |
+            build-android/serendipity
