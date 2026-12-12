@@ -16,3 +16,20 @@ Native files and build metadata:
 | `Serendipity/network_blob.S.in` | Assembler template to embed the downloaded network into the executable. |
 | `README-NATIVE.md` | Native build instructions, supported UCI commands, and explicit porting limitations. |
 | `NATIVE-PORT-CHANGELOG.md` | Per-file change record. |
+
+
+## Follow-up: NNUE workflow diagnostics
+
+- Removed the silent shell equality assertion on the downloaded network size.
+- The workflow now prints the exact downloaded byte count, expected native layout size, and SHA-256 before validating the network.
+- Split official NNUE loading/incremental-accumulator validation into its own step, preserving the C++ loader error output and returning its failure code.
+- This distinguishes download/size mismatch from NNUE parsing or accumulator-validation failures; it does not bypass the native loader's exact-size validation.
+
+
+## NNUE trailing-byte compatibility fix
+
+| File | Change |
+|---|---|
+| `Serendipity/nnue.cpp` | Accepts files containing at least the 16,567,312-byte serialized tensor payload; ignores trailing bytes, matching the original Java loader's read-then-close behavior. Files shorter than the payload still fail with an explicit size error. |
+| `.github/workflows/build-android.yml` | Validates the minimum model payload, reports actual file size and trailing-byte count, and no longer treats valid trailing bytes as a download failure. |
+| `README-NATIVE.md` | Documents the 48-byte difference between the official file length and the Java model payload. |

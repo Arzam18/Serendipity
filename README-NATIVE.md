@@ -11,7 +11,7 @@ This repository retains the original Java project unchanged. The native C++ file
 - Alpha-beta/PVS search, quiescence, transposition table, move ordering, history/killer heuristics, and iterative deepening.
 - ARM64 Advanced SIMD (NEON) code for NNUE accumulator updates and output inference.
 
-The NNUE weights are not included in the original source ZIP. The original project obtains `net2.nnue` from the author's separate `Serendipity-Networks` repository. The Android workflow downloads that exact file, checks its expected binary size (16,567,312 bytes), and embeds it into the executable. No external network file is required when running the resulting Android binary.
+The NNUE weights are not included in the original source ZIP. The original project obtains `net2.nnue` from the author's separate `Serendipity-Networks` repository. The Android workflow downloads that file, verifies that it contains the 16,567,312-byte serialized model payload, validates it with the native loader, and embeds it into the executable. The current Actions download is 16,567,360 bytes: the model payload is 16,567,312 bytes and the extra 48 trailing bytes are ignored, matching the original Java loader. No external network file is required when running the resulting Android binary.
 
 ## Build and tests
 
@@ -32,7 +32,7 @@ cmake --build build-net --parallel
 
 `./build-net/serendipity` starts the UCI engine. For a host build without an embedded network, place `net2.nnue` in the working directory. `--perft N` runs perft without loading an NNUE file. `--nnue-test FILE` checks the loader and compares incremental accumulators with full refreshes on a set of moves.
 
-The manual GitHub Actions workflow is `.github/workflows/build-android.yml`. It targets `arm64-v8a`, Android API 24, NDK r27c (`27.2.12479018`), and static libc++. It downloads the original `net2.nnue`, checks its size, runs the native loader and incremental-accumulator test against that official file on the host, then embeds it for the Android build. ARMv8-A AArch64 already includes NEON. This network uses 16-bit weights/activations; the implementation therefore uses 16-bit/32-bit NEON arithmetic rather than claiming an 8-bit `SDOT`/DotProd path that the network math does not directly support.
+The manual GitHub Actions workflow is `.github/workflows/build-android.yml`. It targets `arm64-v8a`, Android API 24, NDK r27c (`27.2.12479018`), and static libc++. It downloads the original `net2.nnue`, prints its exact byte count and SHA-256, runs the native loader and incremental-accumulator test against that official file on the host, then embeds it for the Android build. The C++ loader performs the authoritative architecture-size check and reports the actual and expected sizes if they differ. ARMv8-A AArch64 already includes NEON. This network uses 16-bit weights/activations; the implementation therefore uses 16-bit/32-bit NEON arithmetic rather than claiming an 8-bit `SDOT`/DotProd path that the network math does not directly support.
 
 ## UCI support
 
