@@ -1,4 +1,3 @@
-
 name: Build Serendipity Android ARM64 NEON
 
 on:
@@ -9,7 +8,7 @@ permissions:
 
 env:
   ANDROID_NDK_VERSION: '27.2.12479018'
-  NNUE_BYTES: '16567312'
+  NNUE_MODEL_BYTES: '16567312'
 
 jobs:
   build:
@@ -56,14 +55,16 @@ jobs:
           curl --fail --location --retry 3 --retry-delay 2 \
             'https://raw.githubusercontent.com/xu-shawn/Serendipity-Networks/main/net2.nnue' \
             --output build-deps/net2.nnue
-
           actual="$(wc -c < build-deps/net2.nnue | tr -d ' ')"
-
           echo "Downloaded official net2.nnue: $actual bytes"
-          echo "Native network layout expects: $NNUE_BYTES bytes"
-
+          echo "Native model payload required: $NNUE_MODEL_BYTES bytes"
           test -s build-deps/net2.nnue
-
+          if [ "$actual" -lt "$NNUE_MODEL_BYTES" ]; then
+            echo "::error::NNUE file is too small: need at least $NNUE_MODEL_BYTES bytes, got $actual" >&2
+            exit 1
+          fi
+          trailing=$((actual - NNUE_MODEL_BYTES))
+          echo "Trailing bytes after Java-compatible model payload: $trailing (ignored, as in the original Java loader)"
           echo "Official network SHA-256:"
           sha256sum build-deps/net2.nnue
 
@@ -83,7 +84,6 @@ jobs:
           set -euo pipefail
           NDK_PATH="$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION"
           test -f "$NDK_PATH/build/cmake/android.toolchain.cmake"
-
           cmake -S . -B build-android -G Ninja \
             -DCMAKE_TOOLCHAIN_FILE="$NDK_PATH/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI=arm64-v8a \
@@ -100,20 +100,16 @@ jobs:
           set -euo pipefail
           ENGINE=build-android/serendipity
           NDK_BIN="$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
-
           file "$ENGINE"
           "$NDK_BIN/llvm-readelf" -h "$ENGINE" | grep -q 'AArch64'
           "$NDK_BIN/llvm-readelf" -h "$ENGINE" | grep -q 'DYN (Position-Independent Executable file)'
-
           if "$NDK_BIN/llvm-readelf" -d "$ENGINE" | grep -q 'libc++_shared.so'; then
             echo 'Unexpected libc++_shared.so dependency' >&2
             exit 1
           fi
-
           "$NDK_BIN/llvm-objdump" -d "$ENGINE" > build-android/disassembly.txt
           grep -Eq '\b(smax|smin)\b' build-android/disassembly.txt
-
-          test "$(stat -c%s "$ENGINE")" -gt "$NNUE_BYTES"
+          test "$(stat -c%s "$ENGINE")" -gt "$NNUE_MODEL_BYTES"
           sha256sum "$ENGINE"
 
       - name: Upload Android engine
