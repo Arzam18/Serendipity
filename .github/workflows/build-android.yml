@@ -29,6 +29,19 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y cmake ninja-build curl
 
+      - name: Show native source layout
+        run: |
+          echo "Repository root: $PWD"
+          echo "Native C++ source files found:"
+          find . -maxdepth 3 -type f \
+            \( -name main.cpp -o -name engine.hpp -o -name chess.cpp -o -name nnue.cpp -o -name search.cpp \) \
+            -print | sort
+          test -f Serendipity/main.cpp
+          test -f Serendipity/engine.hpp
+          test -f Serendipity/chess.cpp
+          test -f Serendipity/nnue.cpp
+          test -f Serendipity/search.cpp
+
       - name: Validate native move generation on host
         run: |
           cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -45,6 +58,7 @@ jobs:
           actual="$(wc -c < build-deps/net2.nnue | tr -d ' ')"
           test "$actual" = "$NNUE_BYTES"
           echo "Official net2.nnue size verified: $actual bytes"
+          ./build-host/serendipity --nnue-test build-deps/net2.nnue
 
       - name: Configure Android ARM64
         run: |
