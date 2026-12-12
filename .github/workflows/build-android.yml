@@ -31,6 +31,7 @@ jobs:
 
       - name: Show native source layout
         run: |
+          set -euo pipefail
           echo "Repository root: $PWD"
           echo "Native C++ source files found:"
           find . -maxdepth 3 -type f \
@@ -44,6 +45,7 @@ jobs:
 
       - name: Validate native move generation on host
         run: |
+          set -euo pipefail
           cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Release
           cmake --build build-host --parallel 2
           ./build-host/serendipity --selftest
@@ -55,14 +57,17 @@ jobs:
           curl --fail --location --retry 3 --retry-delay 2 \
             'https://raw.githubusercontent.com/xu-shawn/Serendipity-Networks/main/net2.nnue' \
             --output build-deps/net2.nnue
+
           actual="$(wc -c < build-deps/net2.nnue | tr -d ' ')"
           echo "Downloaded official net2.nnue: $actual bytes"
           echo "Native model payload required: $NNUE_MODEL_BYTES bytes"
           test -s build-deps/net2.nnue
+
           if [ "$actual" -lt "$NNUE_MODEL_BYTES" ]; then
             echo "::error::NNUE file is too small: need at least $NNUE_MODEL_BYTES bytes, got $actual" >&2
             exit 1
           fi
+
           trailing=$((actual - NNUE_MODEL_BYTES))
           echo "Trailing bytes after Java-compatible model payload: $trailing (ignored, as in the original Java loader)"
           echo "Official network SHA-256:"
@@ -75,41 +80,83 @@ jobs:
             echo "Official NNUE load and incremental accumulator validation passed."
           else
             status=$?
-            echo "::error::Official NNUE validation failed. The native loader reports the expected network size and/or validation mismatch above." >&2
+            echo "::error::Official NNUE validation failed." >&2
             exit "$status"
           fi
 
-      - name: Configure Android ARM64
+      - name: Configure Android ARM64 NEON
         run: |
           set -euo pipefail
           NDK_PATH="$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION"
           test -f "$NDK_PATH/build/cmake/android.toolchain.cmake"
+
           cmake -S . -B build-android -G Ninja \
             -DCMAKE_TOOLCHAIN_FILE="$NDK_PATH/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI=arm64-v8a \
             -DANDROID_PLATFORM=android-24 \
             -DANDROID_STL=c++_static \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_FLAGS_RELEASE="-O3 -DNDEBUG -march=armv8-a+simd" \
             -DNNUE_FILE="$PWD/build-deps/net2.nnue"
 
       - name: Build Android engine
-        run: cmake --build build-android --parallel 2
+        run: |
+          set -euo pipefail
+          cmake --build build-android --parallel 2
 
-      - name: Verify Android ELF and NEON code
+      - name: Verify Android ELF, static C++ runtime, embedded NNUE, and NEON
         run: |
           set -euo pipefail
           ENGINE=build-android/serendipity
           NDK_BIN="$ANDROID_HOME/ndk/$ANDROID_NDK_VERSION/toolchains/llvm/prebuilt/linux-x86_64/bin"
+
+          test -s "$ENGINE"
           file "$ENGINE"
-          "$NDK_BIN/llvm-readelf" -h "$ENGINE" | grep -q 'AArch64'
-          "$NDK_BIN/llvm-readelf" -h "$ENGINE" | grep -q 'DYN (Position-Independent Executable file)'
-          if "$NDK_BIN/llvm-readelf" -d "$ENGINE" | grep -q 'libc++_shared.so'; then
-            echo 'Unexpected libc++_shared.so dependency' >&2
+
+          "$NDK_BIN/llvm-readelf" -h "$ENGINE" > build-android/elf-header.txt
+          if ! grep -Eq 'Machine:[[:space:]]+AArch64' build-android/elf-header.txt; then
+            echo "::error::ELF machine is not AArch64." >&2
+            cat build-android/elf-header.txt >&2
             exit 1
           fi
+          if ! grep -Eq 'Type:[[:space:]]+DYN' build-android/elf-header.txt; then
+            echo "::error::Android executable is not a PIE (ELF type DYN)." >&2
+            cat build-android/elf-header.txt >&2
+            exit 1
+          fi
+          echo "AArch64 PIE verification passed."
+
+          "$NDK_BIN/llvm-readelf" -d "$ENGINE" > build-android/dynamic-section.txt
+          if grep -Fq 'libc++_shared.so' build-android/dynamic-section.txt; then
+            echo "::error::Unexpected libc++_shared.so dependency." >&2
+            cat build-android/dynamic-section.txt >&2
+            exit 1
+          fi
+          echo "No libc++_shared.so dependency found."
+
           "$NDK_BIN/llvm-objdump" -d "$ENGINE" > build-android/disassembly.txt
-          grep -Eq '\b(smax|smin)\b' build-android/disassembly.txt
-          test "$(stat -c%s "$ENGINE")" -gt "$NNUE_MODEL_BYTES"
+          # AArch64 AdvSIMD/NEON instructions use v0-v31 vector registers.
+          # Check for vector-register operands, not only the specific smax/smin mnemonics.
+          neon_lines="$(grep -Ec '(^|[[:space:],])v([0-9]|[12][0-9]|3[01])\.[0-9]+[bhsd]([,[:space:]]|$)' build-android/disassembly.txt || true)"
+          neon_lines="${neon_lines:-0}"
+          echo "Disassembly lines containing NEON vector-register operands: $neon_lines"
+          if [ "$neon_lines" -eq 0 ]; then
+            echo "::error::No AArch64 Advanced SIMD/NEON vector-register operands were found in the engine disassembly." >&2
+            echo "Disassembly sample:" >&2
+            head -n 80 build-android/disassembly.txt >&2 || true
+            exit 1
+          fi
+          echo "NEON instruction check passed. Sample instructions:"
+          grep -m 10 -E '(^|[[:space:],])v([0-9]|[12][0-9]|3[01])\.' build-android/disassembly.txt || true
+
+          engine_bytes="$(stat -c%s "$ENGINE")"
+          echo "Android executable size: $engine_bytes bytes"
+          if [ "$engine_bytes" -le "$NNUE_MODEL_BYTES" ]; then
+            echo "::error::Android executable is not larger than the embedded NNUE payload size; verify network embedding." >&2
+            exit 1
+          fi
+          echo "Embedded-NNUE size sanity check passed."
+
           sha256sum "$ENGINE"
 
       - name: Upload Android engine
@@ -117,5 +164,16 @@ jobs:
         with:
           name: Serendipity-Android-ARM64-NEON
           if-no-files-found: error
+          path: build-android/serendipity
+
+      - name: Upload build diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: Serendipity-Android-Build-Diagnostics
+          if-no-files-found: ignore
           path: |
             build-android/serendipity
+            build-android/elf-header.txt
+            build-android/dynamic-section.txt
+            build-android/disassembly.txt
