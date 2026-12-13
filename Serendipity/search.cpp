@@ -152,6 +152,7 @@ void Searcher::reset() {
     for (int i = 1; i <= 6; ++i) state(-i).continuationHistory = dummyContinuation_[size_t(i - 1)].data();
     for (auto& p : pv_) p.clear();
     nodes_ = 0;
+    rootBestMove_ = Move{};
     seldepth_ = 0;
     nmpMinPly_ = 0;
     aborted_ = false;
@@ -255,31 +256,51 @@ int Searcher::movePickerScore(const Board& b, Move m, Move killer, int /*ply*/,
 
 std::vector<Move> Searcher::pickMoves(Board& b, Move ttMove, Move killer, int ply,
                                       const std::array<int*,6>& continuation, bool qsearch, bool inCheck) {
+    // Reproduce Java MovePicker's staged behavior, including its selection-swap
+    // semantics. In particular, the TT move remains in the scored move array:
+    // after returning it in the TT stage, Java's normal stage later selects and
+    // skips that same entry. Removing it up-front changes tie ordering.
     std::vector<Move> moves;
     b.generatePseudo(moves, qsearch && !inCheck);
-    bool ttUsable = false;
-    if (ttMove.valid()) {
-        for (Move m : moves) if (m == ttMove) { ttUsable = true; break; }
-        if (qsearch && !inCheck && !b.isCapture(ttMove)) ttUsable = false;
-    }
-    std::vector<Move> ordered;
-    ordered.reserve(moves.size());
-    if (ttUsable) ordered.push_back(ttMove);
+
+    bool ttUsable = ttMove.valid() && b.isMovePseudoLegal(ttMove);
+    if (qsearch && !inCheck && ttUsable && !b.isCapture(ttMove)) ttUsable = false;
+
     std::vector<int> scores;
     scores.reserve(moves.size());
-    for (Move m : moves) scores.push_back(movePickerScore(b, m, killer, ply, continuation, qsearch && !inCheck));
-    std::vector<bool> used(moves.size(), false);
-    for (size_t k = 0; k < moves.size(); ++k) {
-        size_t best = moves.size();
-        int bestScore = std::numeric_limits<int>::min();
-        for (size_t j = 0; j < moves.size(); ++j) {
-            if (used[j]) continue;
-            if (ttUsable && moves[j] == ttMove) { used[j] = true; continue; }
-            if (scores[j] > bestScore) { bestScore = scores[j]; best = j; }
+    for (Move m : moves)
+        scores.push_back(movePickerScore(b, m, killer, ply, continuation, qsearch && !inCheck));
+
+    std::vector<Move> ordered;
+    ordered.reserve(moves.size() + (ttUsable ? 1U : 0U));
+    if (ttUsable) ordered.push_back(ttMove); // STAGE_NORMAL_TT / STAGE_QSEARCH_TT
+
+    size_t moveIndex = 0;
+    auto selectMove = [&]() -> Move {
+        if (moveIndex >= moves.size()) return Move{};
+        size_t swapIndex = moveIndex;
+        int maxScore = scores[moveIndex];
+        for (size_t i = moveIndex + 1; i < moves.size(); ++i) {
+            const int currScore = scores[i];
+            if (maxScore < currScore) { // strict comparison is intentional (Java)
+                swapIndex = i;
+                maxScore = currScore;
+            }
         }
-        if (best == moves.size()) break;
-        used[best] = true;
-        ordered.push_back(moves[best]);
+        std::swap(moves[swapIndex], moves[moveIndex]);
+        std::swap(scores[swapIndex], scores[moveIndex]);
+        return moves[moveIndex++];
+    };
+
+    while (moveIndex < moves.size()) {
+        Move selected = selectMove();
+        if (ttUsable && selected == ttMove) {
+            // Java MovePicker.next() calls selectMove() a second time when the
+            // TT move is encountered again in the scored list.
+            if (moveIndex >= moves.size()) break;
+            selected = selectMove();
+        }
+        ordered.push_back(selected);
     }
     return ordered;
 }
@@ -333,7 +354,7 @@ int Searcher::quiesce(Board& board, int alpha, int beta, int ply) {
     int legalCount = 0;
     Move bestMove{};
     for (Move move : moves) {
-        if (aborted_ || shouldStop()) { aborted_ = true; break; }
+        if (aborted_) break;
         if (move.from >= 64 || move.to >= 64) continue;
 
         if (!board.isMoveLegal(move)) continue;
@@ -367,7 +388,7 @@ int Searcher::quiesce(Board& board, int alpha, int beta, int ply) {
 
     if (inCheck && legalCount == 0) return -MATE + ply;
     if (alpha >= oldAlpha)
-        tt_.store(board.hash, bestMove, bestScore, sse.staticEval, -1, BOUND_LOWER, ply);
+        tt_.store(board.hash, rootBestMove_, bestScore, sse.staticEval, -1, BOUND_LOWER, ply);
     else
         tt_.store(board.hash, ttMove, bestScore, sse.staticEval, -1, BOUND_UPPER, ply);
     return bestScore;
@@ -491,7 +512,7 @@ int Searcher::mainSearch(Board& board, int depth, int alpha, int beta, int ply, 
     std::vector<Move> moves = pickMoves(board, ttMove, sse.killer, ply, continuation, false, inCheck);
 
     for (Move move : moves) {
-        if (aborted_ || shouldStop()) { aborted_ = true; return 0; }
+        if (aborted_) return 0;
         if (sameMove(move, sse.excludedMove)) continue;
         if (move.from >= 64 || move.to >= 64) continue;
 
@@ -592,9 +613,7 @@ int Searcher::mainSearch(Board& board, int depth, int alpha, int beta, int ply, 
 
         if (thisMoveEval > alpha) {
             alpha = thisMoveEval;
-            if (ply == 0) {
-                // Root best move is represented by the first move in the current PV.
-            }
+            if (ply == 0) rootBestMove_ = move;
             if (alpha >= beta) {
                 const int bonus = depth * 300 - 300;
                 const int malus = -bonus;
@@ -647,6 +666,7 @@ Move Searcher::search(Board board, const SearchLimits& limits,
     sharedNodes_ = sharedNodes;
     coordinator_ = coordinator;
     nodes_ = 0;
+    rootBestMove_ = Move{};
     seldepth_ = 0;
     nmpMinPly_ = 0;
     aborted_ = false;
@@ -709,6 +729,7 @@ Move Searcher::search(Board board, const SearchLimits& limits,
         if (stop.load(std::memory_order_relaxed)) break;
         if (coordinator_ && (depth > limits_.depth || softTimeExpired())) break;
         currentRootDepth_ = depth;
+        rootBestMove_ = Move{};
         seldepth_ = 0;
         state(0).excludedMove = Move{};
         if (depth > 3) {
@@ -750,7 +771,8 @@ Move Searcher::search(Board board, const SearchLimits& limits,
     }
 
     if (coordinator_ && stop_) stop_->store(true, std::memory_order_relaxed);
-    if (!lastCompletePV.empty()) bestMove = lastCompletePV.front();
+    if (rootBestMove_.valid()) bestMove = rootBestMove_;
+    else if (!lastCompletePV.empty()) bestMove = lastCompletePV.front();
     return bestMove.valid() ? bestMove : fallback;
 }
 

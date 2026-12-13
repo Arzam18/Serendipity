@@ -1,4 +1,6 @@
 #include "engine.hpp"
+#include "move_list.hpp"
+#include "chess_api.hpp"
 #include <sstream>
 #include <cctype>
 #include <cmath>
@@ -111,7 +113,11 @@ uint64_t enPassantZobrist(const Board& board) {
 }
 }
 
-Board::Board() { setFen("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"); }
+Board::Board() { setFen(context.startFEN); }
+
+Board::Board(const BoardContext& gameContext, bool keepHistory) : context(gameContext), updateHistory(keepHistory) {
+    setFen(context.startFEN);
+}
 
 bool Board::setFen(const std::string& f) {
     std::istringstream ss(f);
@@ -131,27 +137,69 @@ bool Board::setFen(const std::string& f) {
     side = stm=="w"?WHITE:BLACK;
     castle=0;
     if(cr!="-") { for(char c:cr) { if(c=='K')castle|=1; if(c=='Q')castle|=2; if(c=='k')castle|=4; if(c=='q')castle|=8; } }
-    ep=-1;
+    ep=-1; epTarget=-1;
     if(eps!="-") { if(eps.size()!=2 || eps[0]<'a' || eps[0]>'h' || eps[1]<'1' || eps[1]>'8') return false; ep=(eps[1]-'1')*8+(eps[0]-'a'); }
     halfmove=std::max(0,hm); fullmove=std::max(1,fm);
-    hash=computeHash(); hashes.clear(); hashes.push_back(hash);
+    if (ep >= 0 && enPassantZobrist(*this) != 0) epTarget = ep + (side == WHITE ? -8 : 8);
+    hash=computeHash(); hashes.clear(); if (updateHistory) hashes.push_back(hash);
+    backup.clear();
     return kingSquare(WHITE)>=0 && kingSquare(BLACK)>=0;
 }
 
-std::string Board::fen() const {
-    std::ostringstream s;
-    for(int r=7;r>=0;--r) {
-        int empty=0;
-        for(int f=0;f<8;++f) { Piece p=squares[r*8+f]; if(p==EMPTY) ++empty; else { if(empty){s<<empty;empty=0;} s<<pieceChar(p); } }
-        if(empty) s<<empty;
-        if(r) s<<'/';
+std::string Board::fen() const { return getFen(true, false); }
+
+std::string Board::getFen(bool includeCounters) const {
+    return getFen(includeCounters, false);
+}
+
+std::string Board::getFen(bool includeCounters, bool onlyOutputEnPassantIfCapturable) const {
+    std::ostringstream out;
+    for (int rank = 7; rank >= 0; --rank) {
+        int empty = 0;
+        for (int file = 0; file < 8; ++file) {
+            const Piece p = squares[size_t(rank * 8 + file)];
+            if (p == EMPTY) {
+                ++empty;
+            } else {
+                if (empty) { out << empty; empty = 0; }
+                out << pieceChar(p);
+            }
+        }
+        if (empty) out << empty;
+        if (rank != 0) out << '/';
     }
-    s<<(side==WHITE?" w ":" b ");
-    if(!castle)s<<'-'; else { if(castle&1)s<<'K';if(castle&2)s<<'Q';if(castle&4)s<<'k';if(castle&8)s<<'q'; }
-    s<<' ';
-    if(ep<0)s<<'-'; else { s<<char('a'+(ep&7))<<char('1'+(ep>>3)); }
-    s<<' '<<halfmove<<' '<<fullmove;
-    return s.str();
+    out << (side == WHITE ? " w " : " b ");
+    std::string rights;
+    if ((castle & 1) && (castle & 2)) rights += "KQ";
+    else if (castle & 1) rights += 'K';
+    else if (castle & 2) rights += 'Q';
+    if ((castle & 4) && (castle & 8)) rights += "kq";
+    else if (castle & 4) rights += 'k';
+    else if (castle & 8) rights += 'q';
+    out << (rights.empty() ? "-" : rights) << ' ';
+    if (ep < 0 || ep >= 64 || (onlyOutputEnPassantIfCapturable && epTarget < 0)) {
+        out << '-';
+    } else {
+        out << char('a' + (ep & 7)) << char('1' + (ep >> 3));
+    }
+    if (includeCounters) out << ' ' << halfmove << ' ' << fullmove;
+    return out.str();
+}
+
+std::string Board::toStringFromWhiteViewPoint() const { return toStringFromViewPoint(WHITE); }
+std::string Board::toStringFromBlackViewPoint() const { return toStringFromViewPoint(BLACK); }
+std::string Board::toStringFromViewPoint(Color viewpoint) const {
+    std::string out;
+    out.reserve(72);
+    for (int ri = 0; ri < 8; ++ri) {
+        const int rank = viewpoint == WHITE ? 7 - ri : ri;
+        for (int fi = 0; fi < 8; ++fi) {
+            const int file = viewpoint == WHITE ? fi : 7 - fi;
+            out += pieceChar(squares[size_t(rank * 8 + file)]);
+        }
+        out += '\n';
+    }
+    return out;
 }
 
 int Board::kingSquare(Color c) const {
@@ -235,6 +283,75 @@ void Board::addPawnMoves(std::vector<Move>& out, int sq, bool capturesOnly) cons
     for (int to : targets) append(to);
 }
 
+
+bool Board::isMoveLegal(Move move, bool fullValidation) const {
+    if (move.from >= 64 || move.to >= 64) return false;
+    const Piece fromPiece = squares[move.from];
+    const Piece toPiece = squares[move.to];
+    if (fullValidation) {
+        if (fromPiece == EMPTY) return false;
+        if (toPiece != EMPTY && colorOf(toPiece) == colorOf(fromPiece)) return false;
+        if (colorOf(fromPiece) != side) return false;
+        const bool pawnPromotion = typeOf(fromPiece) == PAWN &&
+            ((side == WHITE && (move.to >> 3) == 7) || (side == BLACK && (move.to >> 3) == 0));
+        if ((move.promo != 0) != pawnPromotion || move.promo > 4) return false;
+        if (typeOf(fromPiece) == KING) {
+            const int index = context.findKingMove(move);
+            if (index >= 0) {
+                const CastleSpec& cs = context.spec(index);
+                if (!(castle & (1u << index))) return false;
+                if (squares[cs.kingMove.from] != makePiece(side,KING) ||
+                    squares[cs.rookMove.from] != makePiece(side,ROOK)) return false;
+                if ((bitboard() & cs.emptyMask) != 0 || attacked(cs.kingMove.from,opposite(side))) return false;
+                for (int sq : cs.kingPath) if (attacked(sq,opposite(side))) return false;
+                return true;
+            }
+        }
+    }
+    return isMoveLegal(move);
+}
+
+bool Board::isMovePseudoLegal(Move move) const {
+    if (move.from >= 64 || move.to >= 64) return false;
+    const Piece piece = squares[move.from];
+    if (piece == EMPTY || colorOf(piece) != side || !isMoveLegal(move,true)) return false;
+    if (typeOf(piece) == KING && context.findKingMove(move) >= 0) return !inCheck(side);
+    if (squares[move.to] != EMPTY && colorOf(squares[move.to]) == side) return false;
+    const uint64_t fromBB = bit(move.from), toBB = bit(move.to), occupied = bitboard();
+    switch (typeOf(piece)) {
+        case PAWN: {
+            const uint64_t captures = Attacks::getPawnCaptures(side,fromBB,occupied,epTarget);
+            const uint64_t pushes = Attacks::getPawnMoves(side,fromBB,occupied);
+            return ((captures | pushes) & toBB) != 0;
+        }
+        case KNIGHT: return (Attacks::getKnightAttacks(move.from,~bitboard(side)) & toBB) != 0;
+        case BISHOP: return (Attacks::getBishopAttacks(occupied,move.from) & toBB) != 0;
+        case ROOK: return (Attacks::getRookAttacks(occupied,move.from) & toBB) != 0;
+        case QUEEN: return (Attacks::getQueenAttacks(occupied,move.from) & toBB) != 0;
+        case KING: return (Attacks::getKingAttacks(move.from,~bitboard(side)) & toBB) != 0;
+        default: return false;
+    }
+}
+
+bool Board::isAttackedBy(Move move) const {
+    if (move.from >= 64 || move.to >= 64) return false;
+    const Piece piece = squares[move.from];
+    if (piece == EMPTY) return false;
+    const uint64_t toBB = bit(move.to), fromBB = bit(move.from), occupied = bitboard();
+    switch (typeOf(piece)) {
+        case PAWN:
+            if ((move.from & 7) != (move.to & 7))
+                return (Attacks::getPawnCaptures(side,fromBB,occupied,epTarget) & toBB) != 0;
+            return (Attacks::getPawnMoves(side,fromBB,occupied) & toBB) != 0;
+        case KNIGHT: return (Attacks::getKnightAttacks(move.from,~bitboard(side)) & toBB) != 0;
+        case BISHOP: return (Attacks::getBishopAttacks(occupied,move.from) & toBB) != 0;
+        case ROOK: return (Attacks::getRookAttacks(occupied,move.from) & toBB) != 0;
+        case QUEEN: return (Attacks::getQueenAttacks(occupied,move.from) & toBB) != 0;
+        case KING: return (Attacks::getKingAttacks(move.from,~bitboard(side)) & toBB) != 0;
+        default: return false;
+    }
+}
+
 void Board::generatePseudo(std::vector<Move>& out, bool capturesOnly) const {
     out.clear();
     out.reserve(64);
@@ -280,21 +397,22 @@ void Board::generatePseudo(std::vector<Move>& out, bool capturesOnly) const {
     }
 
     if (!capturesOnly) {
-        // Match Java generateCastleMoves(): king-side before queen-side.
-        if (side == WHITE && squares[4] == WK) {
-            if ((castle & 1) && squares[5] == EMPTY && squares[6] == EMPTY && squares[7] == WR &&
-                !attacked(4, BLACK) && !attacked(5, BLACK) && !attacked(6, BLACK))
-                out.push_back({4, 6, 0});
-            if ((castle & 2) && squares[3] == EMPTY && squares[2] == EMPTY && squares[1] == EMPTY && squares[0] == WR &&
-                !attacked(4, BLACK) && !attacked(3, BLACK) && !attacked(2, BLACK))
-                out.push_back({4, 2, 0});
-        } else if (side == BLACK && squares[60] == BK) {
-            if ((castle & 4) && squares[61] == EMPTY && squares[62] == EMPTY && squares[63] == BR &&
-                !attacked(60, WHITE) && !attacked(61, WHITE) && !attacked(62, WHITE))
-                out.push_back({60, 62, 0});
-            if ((castle & 8) && squares[59] == EMPTY && squares[58] == EMPTY && squares[57] == EMPTY && squares[56] == BR &&
-                !attacked(60, WHITE) && !attacked(59, WHITE) && !attacked(58, WHITE))
-                out.push_back({60, 58, 0});
+        // Java BoardContext supports four independently configurable castle
+        // moves. Keep the same right ordering: short before long.
+        for (int index = 0; index < 4; ++index) {
+            const Color castleSide = index < 2 ? WHITE : BLACK;
+            if (castleSide != side || !(castle & (1u << index))) continue;
+            const CastleSpec& spec = context.spec(index);
+            if (!spec.enabled || spec.kingMove.from >= 64 || spec.kingMove.to >= 64 ||
+                spec.rookMove.from >= 64 || spec.rookMove.to >= 64) continue;
+            if (squares[spec.kingMove.from] != makePiece(side, KING) ||
+                squares[spec.rookMove.from] != makePiece(side, ROOK)) continue;
+            if ((occupied & spec.emptyMask) != 0 || attacked(spec.kingMove.from, opposite(side))) continue;
+            bool pathSafe = true;
+            for (int sq : spec.kingPath) {
+                if (sq < 0 || sq >= 64 || attacked(sq, opposite(side))) { pathSafe = false; break; }
+            }
+            if (pathSafe) out.push_back(spec.kingMove);
         }
     }
 }
@@ -304,93 +422,123 @@ bool Board::makeMove(Move m, Undo& u) {
     const Piece moving = squares[m.from];
     if (moving == EMPTY || colorOf(moving) != side) return false;
 
-    u.ep = ep; u.halfmove = halfmove; u.fullmove = fullmove;
+    const int matchedCastleIndex = context.findKingMove(m);
+    const int castleIndex = (typeOf(moving) == KING && matchedCastleIndex >= 0 &&
+        ((matchedCastleIndex < 2 && side == WHITE) || (matchedCastleIndex >= 2 && side == BLACK)) &&
+        (castle & (1u << matchedCastleIndex))) ? matchedCastleIndex : -1;
+    const CastleSpec* castleSpec = castleIndex >= 0 ? &context.spec(castleIndex) : nullptr;
+    u.ep = ep; u.epTarget = epTarget; u.halfmove = halfmove; u.fullmove = fullmove;
     u.castle = castle; u.hash = hash; u.captured = EMPTY; u.capturedSq = m.to;
+    u.castleMove = castleSpec != nullptr;
+    u.rookFrom = castleSpec ? int(castleSpec->rookMove.from) : -1;
+    u.rookTo = castleSpec ? int(castleSpec->rookMove.to) : -1;
 
-    if (typeOf(moving) == PAWN && m.to == ep && squares[m.to] == EMPTY &&
-        ((m.to & 7) != (m.from & 7))) {
-        u.capturedSq = m.to + (side == WHITE ? -8 : 8);
-        u.captured = squares[u.capturedSq];
-    } else {
-        u.captured = squares[m.to];
+    if (!u.castleMove) {
+        if (typeOf(moving) == PAWN && m.to == ep && squares[m.to] == EMPTY &&
+            ((m.to & 7) != (m.from & 7))) {
+            u.capturedSq = m.to + (side == WHITE ? -8 : 8);
+            u.captured = squares[u.capturedSq];
+        } else {
+            u.captured = squares[m.to];
+        }
     }
 
-    // Update Java-compatible Zobrist incrementally. Java updates only the
-    // changed piece-square, castling, en-passant and side keys; recomputing
-    // all 64 squares at every node was a significant native search cost.
     uint64_t nextHash = hash;
     nextHash ^= sideZobrist(side);
     nextHash ^= castleZobrist(castle);
     nextHash ^= enPassantZobrist(*this);
     nextHash ^= pieceZobrist(moving, m.from);
-    if (u.captured != EMPTY) nextHash ^= pieceZobrist(u.captured, u.capturedSq);
 
-    if (u.capturedSq != m.to && u.captured != EMPTY) squares[u.capturedSq] = EMPTY;
-    squares[m.from] = EMPTY;
-    Piece placed = moving;
-    if (m.promo) placed = makePiece(side, PieceType(promoType(m.promo)));
-    squares[m.to] = placed;
-    nextHash ^= pieceZobrist(placed, m.to);
-
-    if (typeOf(moving) == KING && std::abs(int(m.to) - int(m.from)) == 2) {
-        if (m.to == 6) {
-            nextHash ^= pieceZobrist(WR, 7) ^ pieceZobrist(WR, 5);
-            squares[5] = WR; squares[7] = EMPTY;
-        } else if (m.to == 2) {
-            nextHash ^= pieceZobrist(WR, 0) ^ pieceZobrist(WR, 3);
-            squares[3] = WR; squares[0] = EMPTY;
-        } else if (m.to == 62) {
-            nextHash ^= pieceZobrist(BR, 63) ^ pieceZobrist(BR, 61);
-            squares[61] = BR; squares[63] = EMPTY;
-        } else if (m.to == 58) {
-            nextHash ^= pieceZobrist(BR, 56) ^ pieceZobrist(BR, 59);
-            squares[59] = BR; squares[56] = EMPTY;
-        }
+    if (u.castleMove) {
+        const int rookFrom = u.rookFrom, rookTo = u.rookTo;
+        const Piece rook = squares[rookFrom];
+        if (rook != makePiece(side, ROOK)) return false;
+        nextHash ^= pieceZobrist(rook, rookFrom);
+        nextHash ^= pieceZobrist(moving, m.to);
+        nextHash ^= pieceZobrist(rook, rookTo);
+        // Clear both origins before placing either piece; this also handles
+        // Chess960-style origin/destination overlap cases.
+        squares[m.from] = EMPTY;
+        squares[rookFrom] = EMPTY;
+        squares[m.to] = EMPTY;
+        squares[rookTo] = EMPTY;
+        squares[m.to] = moving;
+        squares[rookTo] = rook;
+    } else {
+        if (u.captured != EMPTY) nextHash ^= pieceZobrist(u.captured, u.capturedSq);
+        if (u.capturedSq != m.to && u.captured != EMPTY) squares[u.capturedSq] = EMPTY;
+        squares[m.from] = EMPTY;
+        Piece placed = moving;
+        if (m.promo) placed = makePiece(side, PieceType(promoType(m.promo)));
+        squares[m.to] = placed;
+        nextHash ^= pieceZobrist(placed, m.to);
     }
 
-    if (moving == WK) castle &= uint8_t(~3);
-    if (moving == BK) castle &= uint8_t(~12);
-    if (m.from == 0 || m.to == 0) castle &= uint8_t(~2);
-    if (m.from == 7 || m.to == 7) castle &= uint8_t(~1);
-    if (m.from == 56 || m.to == 56) castle &= uint8_t(~8);
-    if (m.from == 63 || m.to == 63) castle &= uint8_t(~4);
+    if (typeOf(moving) == KING) {
+        if (side == WHITE) castle &= uint8_t(~3u); else castle &= uint8_t(~12u);
+    }
+    // A rook move or capture from a configured castling-rook origin revokes
+    // precisely that right; this is BoardContext-aware rather than corner-based.
+    for (int index = 0; index < 4; ++index) {
+        const CastleSpec& spec = context.spec(index);
+        if (!spec.enabled) continue;
+        if (int(m.from) == int(spec.rookMove.from) ||
+            (!u.castleMove && u.captured != EMPTY && u.capturedSq == int(spec.rookMove.from)))
+            castle &= uint8_t(~(1u << index));
+    }
 
-    ep = -1;
-    if (typeOf(moving) == PAWN && std::abs(int(m.to) - int(m.from)) == 16)
+    ep = -1; epTarget = -1;
+    if (!u.castleMove && typeOf(moving) == PAWN && std::abs(int(m.to) - int(m.from)) == 16)
         ep = (int(m.from) + int(m.to)) / 2;
-    halfmove = (typeOf(moving) == PAWN || u.captured != EMPTY) ? 0 : halfmove + 1;
+    halfmove = (!u.castleMove && (typeOf(moving) == PAWN || u.captured != EMPTY)) ? 0 : halfmove + 1;
     if (side == BLACK) ++fullmove;
     side = opposite(side);
+    if (ep >= 0 && enPassantZobrist(*this) != 0) epTarget = m.to;
 
     nextHash ^= castleZobrist(castle);
     nextHash ^= enPassantZobrist(*this);
     nextHash ^= sideZobrist(side);
     hash = nextHash;
-    hashes.push_back(hash);
+    u.historyAdded = updateHistory;
+    if (updateHistory) hashes.push_back(hash);
     return true;
 }
 
 void Board::unmakeMove(Move m,const Undo& u) {
-    side=opposite(side);
-    Piece moving=Piece(0);
-    if(m.promo) moving=makePiece(side,PAWN); else moving=squares[m.to];
-    squares[m.from]=moving;
-    squares[m.to]=EMPTY;
-    if(typeOf(moving)==KING&&std::abs(int(m.to)-int(m.from))==2) {
-        if(m.to==6){squares[7]=WR;squares[5]=EMPTY;}
-        else if(m.to==2){squares[0]=WR;squares[3]=EMPTY;}
-        else if(m.to==62){squares[63]=BR;squares[61]=EMPTY;}
-        else if(m.to==58){squares[56]=BR;squares[59]=EMPTY;}
+    side = opposite(side);
+    if (u.castleMove) {
+        const Piece king = makePiece(side, KING);
+        const Piece rook = makePiece(side, ROOK);
+        squares[m.to] = EMPTY;
+        squares[u.rookTo] = EMPTY;
+        squares[m.from] = king;
+        squares[u.rookFrom] = rook;
+    } else {
+        Piece moving = m.promo ? makePiece(side, PAWN) : squares[m.to];
+        squares[m.from] = moving;
+        squares[m.to] = EMPTY;
+        if (u.captured != EMPTY && u.capturedSq >= 0) squares[u.capturedSq] = u.captured;
     }
-    if(u.captured!=EMPTY&&u.capturedSq>=0)squares[u.capturedSq]=u.captured;
-    ep=u.ep;halfmove=u.halfmove;fullmove=u.fullmove;castle=u.castle;hash=u.hash;
-    if(!hashes.empty())hashes.pop_back();
+    ep = u.ep; epTarget = u.epTarget; halfmove = u.halfmove; fullmove = u.fullmove; castle = u.castle; hash = u.hash;
+    if (u.historyAdded && !hashes.empty()) hashes.pop_back();
 }
 
 bool Board::isMoveLegal(Move move) const {
     if (move.from >= 64 || move.to >= 64) return false;
     const Piece moving = squares[move.from];
     if (moving == EMPTY || colorOf(moving) != side) return false;
+
+    const int castleIndex = typeOf(moving) == KING ? context.findKingMove(move) : -1;
+    if (castleIndex >= 0) {
+        if (!(castle & (1u << castleIndex))) return false;
+        const CastleSpec& spec = context.spec(castleIndex);
+        if (squares[spec.rookMove.from] != makePiece(side, ROOK)) return false;
+        uint64_t occupied = bitboard();
+        if ((occupied & spec.emptyMask) != 0 || attacked(spec.kingMove.from, opposite(side))) return false;
+        for (int sq : spec.kingPath)
+            if (sq < 0 || sq >= 64 || attacked(sq, opposite(side))) return false;
+        return true;
+    }
 
     const bool kingMove = typeOf(moving) == KING;
     const int kingSq = kingMove ? int(move.to) : kingSquare(side);
@@ -441,6 +589,7 @@ bool Board::isQuiet(Move m) const { return !isCapture(m) && m.promo == 0; }
 
 bool Board::repetition(int count) const {
     // Same backward scan and count semantics as Java Board.isRepetition(n).
+    if (hashes.empty()) return false;
     const int i = std::min<int>(int(hashes.size()) - 1, halfmove);
     if (hashes.size() >= 4) {
         const uint64_t lastKey = hashes.back();
@@ -454,7 +603,7 @@ bool Board::repetition(int count) const {
     return false;
 }
 
-bool Board::isDraw() const { return halfmove >= 100 || repetition(3) || insufficientMaterial(); }
+bool Board::isDraw() { return repetition(3) || insufficientMaterial() || halfmove >= 100 || isStalemate(); }
 
 bool Board::hasNonPawnMaterial(Color c) const {
     for (Piece p : squares) {
@@ -583,23 +732,49 @@ bool Board::givesCheck(Move m) const {
 }
 
 bool Board::makeNullMove(Undo& u) {
-    u.ep = ep; u.halfmove = halfmove; u.fullmove = fullmove;
-    u.castle = castle; u.hash = hash; u.captured = EMPTY; u.capturedSq = -1;
+    u.ep = ep; u.epTarget = epTarget; u.halfmove = halfmove; u.fullmove = fullmove;
+    u.castle = castle; u.hash = hash; u.captured = EMPTY; u.capturedSq = -1; u.castleMove = false; u.rookFrom = u.rookTo = -1;
     uint64_t nextHash = hash ^ sideZobrist(side) ^ enPassantZobrist(*this);
     ++halfmove;
-    ep = -1;
+    ep = -1; epTarget = -1;
     side = opposite(side);
     nextHash ^= sideZobrist(side);
     hash = nextHash;
-    hashes.push_back(hash);
+    u.historyAdded = updateHistory;
+    if (updateHistory) hashes.push_back(hash);
     return true;
 }
 
 void Board::unmakeNullMove(const Undo& u) {
     side = opposite(side);
-    ep = u.ep; halfmove = u.halfmove; fullmove = u.fullmove;
+    ep = u.ep; epTarget = u.epTarget; halfmove = u.halfmove; fullmove = u.fullmove;
     castle = u.castle; hash = u.hash;
-    if (!hashes.empty()) hashes.pop_back();
+    if (u.historyAdded && !hashes.empty()) hashes.pop_back();
+}
+
+void Board::clear() {
+    squares.fill(EMPTY); side=WHITE; castle=0; ep=-1; epTarget=-1; halfmove=0; fullmove=1;
+    hash=computeHash(); hashes.clear(); if (updateHistory) hashes.push_back(hash); backup.clear();
+}
+
+void Board::setPiece(Piece piece, int square) {
+    if (square < 0 || square >= 64) throw std::out_of_range("square index");
+    squares[size_t(square)] = piece;
+    hash = computeHash();
+    if (updateHistory && !hashes.empty()) hashes.back() = hash;
+}
+
+void Board::unsetPiece(Piece piece, int square) {
+    if (square < 0 || square >= 64) throw std::out_of_range("square index");
+    if (squares[size_t(square)] == piece) squares[size_t(square)] = EMPTY;
+    hash = computeHash();
+    if (updateHistory && !hashes.empty()) hashes.back() = hash;
+}
+
+bool Board::hasPiece(Piece piece, int* locations, size_t count) const {
+    for (size_t i=0; i<count; ++i)
+        if (locations[i] >= 0 && locations[i] < 64 && squares[size_t(locations[i])] == piece) return true;
+    return false;
 }
 
 bool Board::insufficientMaterial() const {
@@ -656,6 +831,109 @@ bool Board::insufficientMaterial() const {
     return total < 4;
 }
 
+uint64_t Board::bitboard() const {
+    uint64_t result = 0;
+    for (int sq = 0; sq < 64; ++sq) if (squares[size_t(sq)] != EMPTY) result |= bit(sq);
+    return result;
+}
+
+uint64_t Board::bitboard(Piece p) const {
+    if (p == EMPTY) return 0;
+    uint64_t result = 0;
+    for (int sq = 0; sq < 64; ++sq) if (squares[size_t(sq)] == p) result |= bit(sq);
+    return result;
+}
+
+uint64_t Board::bitboard(Color c, PieceType t) const { return bitboard(makePiece(c, t)); }
+
+uint64_t Board::bitboard(PieceType t) const { return bitboard(WHITE, t) | bitboard(BLACK, t); }
+
+uint64_t Board::bitboard(Color c) const {
+    uint64_t result = 0;
+    for (int sq = 0; sq < 64; ++sq) {
+        const Piece p = squares[size_t(sq)];
+        if (p != EMPTY && colorOf(p) == c) result |= bit(sq);
+    }
+    return result;
+}
+
+std::array<uint64_t,2> Board::sideBitboards() const { return {bitboard(WHITE), bitboard(BLACK)}; }
+
+std::vector<int> Board::pieceLocations(Piece p) const {
+    std::vector<int> result;
+    for (int sq = 0; sq < 64; ++sq) if (squares[size_t(sq)] == p) result.push_back(sq);
+    return result;
+}
+
+int Board::firstPieceLocation(Piece p) const {
+    for (int sq = 0; sq < 64; ++sq) if (squares[size_t(sq)] == p) return sq;
+    return -1;
+}
+
+uint64_t Board::squareAttackedBy(int sq, Color by) const { return squareAttackedBy(sq,by,bitboard()); }
+
+uint64_t Board::squareAttackedBy(int sq, Color by, uint64_t occupancy) const {
+    if (sq < 0 || sq >= 64) return 0;
+    uint64_t attackers = 0;
+    for (int from = 0; from < 64; ++from) {
+        const Piece p = squares[size_t(from)];
+        if (p != EMPTY && colorOf(p) == by && (occupancy & bit(from)) &&
+            attacksWithOccupancy(squares, from, sq, occupancy)) attackers |= bit(from);
+    }
+    return attackers;
+}
+
+uint64_t Board::squareAttackedByPieceType(int sq, Color by, PieceType type) const {
+    return squareAttackedByPieceType(sq,by,type,bitboard());
+}
+
+uint64_t Board::squareAttackedByPieceType(int sq, Color by, PieceType type, uint64_t occupancy) const {
+    if (sq < 0 || sq >= 64) return 0;
+    uint64_t attackers = 0;
+    for (int from = 0; from < 64; ++from) {
+        const Piece p = squares[size_t(from)];
+        if (p != EMPTY && colorOf(p) == by && typeOf(p) == type && (occupancy & bit(from)) &&
+            attacksWithOccupancy(squares, from, sq, occupancy)) attackers |= bit(from);
+    }
+    return attackers;
+}
+
+bool Board::squareListAttacked(const std::vector<int>& list, Color by) const {
+    for (int sq : list) if (attacked(sq, by)) return true;
+    return false;
+}
+
+bool Board::isMated() {
+    if (!inCheck(side)) return false;
+    std::vector<Move> moves;
+    generateLegal(moves);
+    return moves.empty();
+}
+
+bool Board::isStalemate() {
+    if (inCheck(side)) return false;
+    std::vector<Move> moves;
+    generateLegal(moves);
+    return moves.empty();
+}
+
+std::string Board::positionId() const {
+    std::istringstream input(fen());
+    std::string placement, stm, rights, epField;
+    input >> placement >> stm >> rights >> epField;
+    if (epTarget < 0 || ep < 0 || ep >= 64) epField = "-";
+    return placement + " " + stm + " " + rights + " " + epField;
+}
+
+bool Board::equals(const Board& other) const {
+    return squares == other.squares && side == other.side && castle == other.castle &&
+        ep == other.ep && epTarget == other.epTarget;
+}
+
+bool Board::strictEquals(const Board& other) const {
+    return equals(other) && hashes == other.hashes;
+}
+
 uint64_t Board::computeHash() const {
     uint64_t h = castleZobrist(castle) ^ sideZobrist(side) ^ enPassantZobrist(*this);
     for (int sq = 0; sq < 64; ++sq)
@@ -668,9 +946,7 @@ std::string Board::moveToUci(Move m) {
     if(m.promo){static const char pc[]={' ','n','b','r','q'};s+=pc[m.promo];}return s;
 }
 bool Board::applyUciMove(const std::string& s) {
-    std::vector<Move> moves;generateLegal(moves);
-    for(Move m:moves) { if(moveToUci(m)==s) { Undo u; return makeMove(m,u); } }
-    return false;
+    return applyMoveNotation(*this, s);
 }
 uint64_t Board::perft(int depth) {
     if(depth<=0) return 1;

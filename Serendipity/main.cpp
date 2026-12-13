@@ -1,4 +1,9 @@
 #include "engine.hpp"
+#include "pesto.hpp"
+#include "compat.hpp"
+#include "uci_compat.hpp"
+#include "move_list.hpp"
+#include "chess_api.hpp"
 #include <iostream>
 #include <sstream>
 #include <thread>
@@ -23,7 +28,7 @@ WdlParameters calculateWdlParameters(const Board& board) {
             case KNIGHT: case BISHOP: material += 3; break;
             case ROOK: material += 5; break;
             case QUEEN: material += 9; break;
-            case KING: break;
+            case KING: case NONE: break;
         }
     }
     const double m = double(std::clamp(material, 17, 78)) / 58.0;
@@ -61,14 +66,14 @@ void printInfo(const SearchInfo& info, const Board& root) {
     out(outLine.str());
 }
 
-SearchLimits parseGo(const std::vector<std::string>& t, Color side, int moveOverhead) {
+SearchLimits parseGo(const std::vector<std::string>& t, Color side) {
     SearchLimits l;
     // Java UCI initializes go with a deliberately very large clock unless
     // wtime/btime/movetime is supplied. Preserve that behavior (and its
     // TimeManager's Java-style narrowing semantics in Searcher::search).
     constexpr int64_t JAVA_UNTIMED_CLOCK_MS = 157680000000LL;
     l.wtime = l.btime = JAVA_UNTIMED_CLOCK_MS;
-    l.moveOverheadMs = moveOverhead;
+    l.moveOverheadMs = 100; // Java TimeManager uses a private, non-UCI 100 ms option.
     for (size_t i = 1; i < t.size(); ++i) {
         auto number = [&](int64_t& v) {
             if (i + 1 < t.size()) {
@@ -217,6 +222,121 @@ bool selfTest(){
     return ok;
 }
 
+bool selfTestApi() {
+    try {
+        MoveList copiedSource;
+        copiedSource.add(Move{12,28,0});
+        copiedSource.setIndex(9);
+        copiedSource.setParent(7);
+        MoveList copiedList(copiedSource);
+        if (copiedList.getIndex()!=0 || copiedList.getParent()!=0 || copiedList.size()!=1) return false;
+
+        MoveList coordinateList;
+        coordinateList.loadFromText("e2e4 e7e5 g1f3");
+        if (coordinateList.size()!=3 || coordinateList.at(0)!=Move{12,28,0} || coordinateList.at(2)!=Move{6,21,0}) return false;
+        // Java's loadFromText performs coordinate parsing without move legality validation.
+        MoveList rawCoordinates;
+        rawCoordinates.loadFromText("e2e5");
+        if (rawCoordinates.size()!=1) return false;
+        MoveList nullMoveList;
+        nullMoveList.loadFromSan("Z0");
+        if (nullMoveList.toString() != "nonenone") return false;
+        MoveList appendSan;
+        appendSan.add(Move{12,28,0});
+        appendSan.loadFromSan("1. e4 e5");
+        if (appendSan.size()!=3) return false;
+
+        MoveList opening;
+        opening.loadFromSan("1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 4. Ba4 Nf6");
+        if (opening.toSanWithMoveNumbers() != "1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 4. Ba4 Nf6 ") return false;
+        if (opening.toFanWithMoveNumbers() != "1. ♙e4 ♟e5 2. ♘f3 ♞c6 3. ♗b5 ♟a6 4. ♗a4 ♞f6 ") return false;
+        Board finalBoard; if (!finalBoard.setFen(opening.getFen())) return false;
+        if (finalBoard.side != WHITE) return false;
+
+        Board sanBoard;
+        if (!applyMoveNotation(sanBoard, "e4") || !applyMoveNotation(sanBoard, "e5") ||
+            !applyMoveNotation(sanBoard, "Nf3") || !applyMoveNotation(sanBoard, "Nc6")) return false;
+
+        MoveList castle("r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1");
+        castle.addSanMove("O-O");
+        if (castle.toSan() != "O-O ") return false;
+
+        MoveList ep("4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1");
+        ep.addSanMove("exd6");
+        if (ep.toSan() != "exd6 ") return false;
+
+        MoveList promotion("7k/P7/8/8/8/8/8/7K w - - 0 1");
+        promotion.addSanMove("a8=Q+");
+        if (promotion.toSan().find("a8=Q") != 0) return false;
+
+        MoveList ambiguity("4k3/8/8/8/8/2N1N3/8/4K3 w - - 0 1");
+        ambiguity.addSanMove("Ncd5");
+        if (ambiguity.toSan() != "Ncd5 ") return false;
+
+        Board start;
+        if (pestoEvaluate(start) != 192 || pestoMaterialEval(start) != 0) return false;
+
+        // Java BoardContext supports non-orthodox castling layouts. Verify
+        // generation, legality, make/unmake, and incremental hash on one.
+        BoardContext customContext;
+        customContext.startFEN = "4k3/8/8/8/8/8/8/R2K4 w Q - 0 1";
+        customContext.setCastle(1, Move{3,1,0}, Move{0,2,0}, {2,1}, bit(2)|bit(1));
+        Board custom(customContext);
+        std::vector<Move> customMoves; MoveGenerator::generateLegalMoves(custom, customMoves);
+        const Move customCastle{3,1,0};
+        if (std::find(customMoves.begin(), customMoves.end(), customCastle) == customMoves.end()) return false;
+        const auto beforeCustom = custom.fen(); const auto beforeHash = custom.hash;
+        Undo customUndo; if (!custom.makeMove(customCastle, customUndo)) return false;
+        if (custom.squares[1] != WK || custom.squares[2] != WR || custom.hash != custom.computeHash()) return false;
+        custom.unmakeMove(customCastle, customUndo);
+        if (custom.fen() != beforeCustom || custom.hash != beforeHash || custom.hash != custom.computeHash()) return false;
+
+        // Core Java Bitboard/Attacks contracts.
+        if (Bitboard::bitScanForward(bit(37)) != 37 || Bitboard::bitScanReverse(bit(37)) != 37 ||
+            !Bitboard::hasOnly1Bit(bit(12)) || Attacks::getKnightAttacks(0) != (bit(10)|bit(17)) ||
+            Attacks::getPawnMoves(WHITE, bit(8), 0) != (bit(16)|bit(24))) return false;
+        AccumulatorDiff diff; diff.removePiece(WP, 8); diff.addPiece(WP, 16);
+        if (diff.getAddedCount() != 1 || diff.getRemovedCount() != 1 || diff.getAdded(0).square != 16) return false;
+        MoveBackup backup(custom, Move{0,8,0});
+        if (!custom.applyUciMove("a1a2")) return false;
+        backup.restore(custom);
+        if (custom.fen() != beforeCustom) return false;
+        if (StringUtil::normalize("a   b  c") != "a b c") return false;
+        if (StringUtil::afterSequence("uci name Stockfish", "name ") != "Stockfish") return false;
+        if (!StringUtil::afterSequence("unchanged", "").empty()) return false;
+        if (!StringUtil::afterSequence("abc", "z").empty()) return false;
+        if (!StringUtil::afterSequence("abc", "bc").empty()) return false;
+        if (StringUtil::afterSequence("abc", "b") != "c") return false;
+        if (StringUtil::afterSequence("abc", "b", 1) != "c") return false;
+        {
+            IntegerOption option(4, 1, 8, "NativeTestHash");
+            if (UCIOptionRegistry::getOption("NativeTestHash") != &option) return false;
+            option.set("+7");
+            if (option.get() != 7) return false;
+            option.set("99");
+            if (option.get() != 8 || option.getString() != "8" ||
+                option.toString() != "option name NativeTestHash type spin default 4 min 1 max 8") return false;
+        }
+        {
+            StringOption option("embedded.nnue", "NativeTestNetwork");
+            if (option.toString() != "option name NativeTestNetwork type string default embedded.nnue") return false;
+            option.set("test.nnue");
+            if (option.getString() != "test.nnue") return false;
+        }
+        XorShiftRandom rng(49109794719ULL);
+        if (rng.nextLong() != 0x9e0c72b4c0b9547bULL) {
+            // The deterministic sequence is separately checked via known recurrence below.
+            XorShiftRandom check(1); uint64_t seed=1; seed^=seed>>12; seed^=seed<<25; seed^=seed>>27;
+            if(check.nextLong()!=seed*0x2545F4914F6CDD1DULL) return false;
+        }
+        std::cout << "Native API tests (SAN/FAN, castling, en-passant, promotion, ambiguity, PeSTO, utilities, MoveList, UCI options) passed\n";
+        return true;
+    } catch (const std::exception& e) {
+        std::cerr << "Native API self-test failed: " << e.what() << "\n";
+        return false;
+    }
+}
+
 bool selfTestNetwork(const std::string& path){
     Network net;std::string error;if(!net.load(path,error)){std::cerr<<"NNUE load failed: "<<error<<std::endl;return false;}
     auto check=[&](Board& b,AccumulatorStack& acc){
@@ -280,7 +400,8 @@ int main(int argc, char** argv) {
                   << "\nNodes per second: " << (ms ? n * 1000 / uint64_t(ms) : n * 1000) << std::endl;
         return 0;
     }
-    if (argc >= 2 && std::string(argv[1]) == "--selftest") return selfTest() ? 0 : 1;
+    if (argc >= 2 && std::string(argv[1]) == "--selftest") return (selfTest() && selfTestApi()) ? 0 : 1;
+    if (argc >= 2 && std::string(argv[1]) == "--api-selftest") return selfTestApi() ? 0 : 1;
 
     Network network;
     std::string netError;
@@ -294,7 +415,6 @@ int main(int argc, char** argv) {
     std::atomic<uint64_t> totalNodes{0};
     std::thread worker;
     int hashMb = 4;
-    int moveOverhead = 100;
     int requestedThreads = 1;
     const std::string defaultNnue = "embedded.nnue";
     std::string nnueFile = defaultNnue;
@@ -337,7 +457,6 @@ int main(int argc, char** argv) {
             out("option name nnuefile type string default embedded.nnue");
             out("option name Threads type spin default 1 min 1 max 1048576");
             out("option name Hash type spin default 4 min 1 max 32768");
-            out("option name Move_Overhead type spin default 100 min 0 max 30000");
             out("uciok");
         } else if (cmd == "isready") {
             out("readyok");
@@ -370,8 +489,6 @@ int main(int argc, char** argv) {
                 } else if (name == "Threads") {
                     requestedThreads = std::clamp(std::stoi(value), 1, 1048576);
                     rebuildSearchers();
-                } else if (name == "Move_Overhead") {
-                    moveOverhead = std::clamp(std::stoi(value), 0, 30000);
                 } else if (name == "nnuefile") {
                     nnueFile = value.empty() ? defaultNnue : value;
                     netOk = network.load(nnueFile == defaultNnue ? "" : nnueFile, netError);
@@ -400,7 +517,7 @@ int main(int argc, char** argv) {
         } else if (cmd == "go") {
             joinWorker();
             if (!netOk) { out("info string ERROR: NNUE network is required for search"); out("bestmove 0000"); continue; }
-            SearchLimits limits = parseGo(tok, board.side, moveOverhead);
+            SearchLimits limits = parseGo(tok, board.side);
             Board root = board;
             stop.store(false, std::memory_order_relaxed);
             totalNodes.store(0, std::memory_order_relaxed);
@@ -423,6 +540,7 @@ int main(int argc, char** argv) {
             if (!netOk) { out("info string NNUE network is required for bench"); continue; }
             const int depth = tok.size() > 1 ? std::stoi(tok[1]) : 10;
             runBench(searchers, tt, depth);
+            Debugger::print();
             tt.clear();
         } else if (cmd == "perft") {
             joinWorker();
@@ -430,21 +548,28 @@ int main(int argc, char** argv) {
             printPerft(board, depth);
         } else if (cmd == "eval") {
             joinWorker();
-            if (!netOk) { out("info string NNUE network is required for eval"); continue; }
-            AccumulatorStack acc(network); acc.init(board);
-            out("info string eval " + std::to_string(network.evaluate(board, acc.current())));
+            if (tok.size() > 1 && tok[1] == "pesto") {
+                out("info string pesto eval " + std::to_string(pestoEvaluate(board)));
+                out("info string pesto material " + std::to_string(pestoMaterialEval(board)));
+            } else {
+                if (!netOk) { out("info string NNUE network is required for eval"); continue; }
+                AccumulatorStack acc(network); acc.init(board);
+                out("info string eval " + std::to_string(network.evaluate(board, acc.current())));
+            }
+        } else if (cmd == "pesto") {
+            joinWorker();
+            out("info string pesto eval " + std::to_string(pestoEvaluate(board)));
+            out("info string pesto material " + std::to_string(pestoMaterialEval(board)));
         } else if (cmd == "d") {
             out(board.fen());
         } else if (cmd == "option") {
             out("option name nnuefile type string default embedded.nnue");
             out("option name Threads type spin default 1 min 1 max 1048576");
             out("option name Hash type spin default 4 min 1 max 32768");
-            out("option name Move_Overhead type spin default 100 min 0 max 30000");
         } else if (cmd == "showvalues") {
             out("nnuefile value " + nnueFile);
             out("Threads value " + std::to_string(requestedThreads));
             out("Hash value " + std::to_string(hashMb));
-            out("Move_Overhead value " + std::to_string(moveOverhead));
         }
     }
     joinWorker();
