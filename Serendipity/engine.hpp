@@ -10,6 +10,7 @@
 #include <vector>
 #include <algorithm>
 #include <limits>
+#include <mutex>
 
 namespace serendipity {
 constexpr int MAX_PLY = 245;
@@ -59,6 +60,7 @@ public:
     std::string fen() const;
     void generatePseudo(std::vector<Move>& out, bool capturesOnly = false) const;
     void generateLegal(std::vector<Move>& out);
+    bool isMoveLegal(Move move) const; // Java Board.isMoveLegal(move, false) equivalent.
     bool makeMove(Move m, Undo& u);
     void unmakeMove(Move m, const Undo& u);
     bool attacked(int sq, Color by) const;
@@ -66,8 +68,16 @@ public:
     int kingSquare(Color c) const;
     bool isDraw() const;
     bool insufficientMaterial() const;
+    bool repetition(int count) const;
+    bool hasNonPawnMaterial(Color c) const;
+    bool hasNonPawnMaterial() const { return hasNonPawnMaterial(side); }
     bool isCapture(Move m) const;
     bool isQuiet(Move m) const;
+    bool givesCheck(Move m) const;
+    int moveEstimatedValue(Move m) const;
+    bool staticExchangeEvaluation(Move m, int threshold) const;
+    bool makeNullMove(Undo& u);
+    void unmakeNullMove(const Undo& u);
     uint64_t computeHash() const;
     uint64_t perft(int depth);
     bool applyUciMove(const std::string& s);
@@ -104,29 +114,43 @@ public:
     void pop() { if (ply_ > 0) --ply_; }
     const std::array<std::array<int16_t,HIDDEN>,2>& current() const { return stack_[ply_]; }
 private:
+    struct CacheEntry {
+        std::array<int16_t,HIDDEN> values{};
+        std::array<Piece,64> squares{};
+        int kingSquare = -1;
+        bool valid = false;
+    };
     const Network& net_;
     std::array<std::array<std::array<int16_t,HIDDEN>,2>,MAX_PLY+2> stack_{};
+    std::array<std::array<CacheEntry,INPUT_BUCKETS>,2> cache_{};
     int ply_ = 0;
+    void loadFromCache(const Board& board, Color perspective, int16_t* out);
 };
 
 struct SearchLimits {
     int depth = MAX_PLY;
-    int movestogo = 30;
+    int movestogo = 0;
     int64_t movetime = -1, wtime = -1, btime = -1, winc = 0, binc = 0, nodes = 0;
     bool infinite = false;
+    int moveOverheadMs = 100;
 };
-struct SearchInfo { int depth=0, seldepth=0, score=0; uint64_t nodes=0; int64_t timeMs=0; std::vector<Move> pv; };
+struct SearchInfo { int depth=0, seldepth=0, score=0, hashfull=0; uint64_t nodes=0; int64_t timeMs=0; std::vector<Move> pv; };
 
 class TranspositionTable {
 public:
-    struct Entry { uint64_t key=0; uint32_t move=0; int16_t score=0, eval=0; int8_t depth=-1, bound=0; uint8_t age=0; };
+    struct Entry { uint64_t key=0; uint32_t move=0; int16_t score=0, eval=0; int16_t depth=-4; int8_t bound=0; bool hit=false; };
     void resize(int mb);
     void clear();
-    Entry* probe(uint64_t key);
+    Entry probe(uint64_t key) const;
     void store(uint64_t key, Move move, int score, int eval, int depth, int bound, int ply);
+    int hashfull() const;
 private:
-    std::vector<Entry> table_;
-    uint8_t age_ = 0;
+    // Java uses parallel short[] and long[] arrays (10 bytes per logical
+    // entry). Atomic words preserve the same two-fragment layout while making
+    // shared-TT access safe for Lazy SMP without a mutex on every node.
+    std::unique_ptr<std::atomic<uint16_t>[]> data1_;
+    std::unique_ptr<std::atomic<uint64_t>[]> data2_;
+    size_t size_ = 0;
 };
 
 class Searcher {
@@ -134,29 +158,59 @@ public:
     Searcher(const Network& network, TranspositionTable& tt);
     Move search(Board board, const SearchLimits& limits,
                 const std::function<void(const SearchInfo&)>& callback,
-                std::atomic<bool>& stop);
+                std::atomic<bool>& stop, bool coordinator = true,
+                std::atomic<uint64_t>* sharedNodes = nullptr);
     uint64_t nodes() const { return nodes_; }
+    void reset();
 private:
+    struct SearchState {
+        bool inCheck=false, ttHit=false;
+        int moveCount=0, staticEval=30002;
+        Move killer{}, move{}, excludedMove{};
+        int* continuationHistory=nullptr;
+    };
     const Network& net_;
     TranspositionTable& tt_;
     std::unique_ptr<AccumulatorStack> accum_;
-    std::array<std::array<Move,2>,MAX_PLY> killers_{};
-    int history_[2][64][64]{};
-    std::array<std::vector<Move>,MAX_PLY> pv_{};
-    std::array<int,MAX_PLY> pvLen_{};
+    std::array<SearchState,MAX_PLY+9> stack_{};
+    std::array<int,64*64> history_{};
+    std::vector<int> captureHistory_;
+    std::vector<int> continuationHistory_;
+    std::array<std::array<int,13*64>,6> dummyContinuation_{};
+    std::array<std::vector<Move>,MAX_PLY+1> pv_{};
+    std::array<std::array<int,MAX_PLY+1>,MAX_PLY+1> reduction_{};
     uint64_t nodes_ = 0;
     int seldepth_ = 0;
+    int nmpMinPly_ = 0;
+    int currentRootDepth_ = 0;
     SearchLimits limits_{};
     std::atomic<bool>* stop_ = nullptr;
-    std::chrono::steady_clock::time_point start_, deadline_;
-    int64_t timeLimitMs_ = 0;
+    std::atomic<uint64_t>* sharedNodes_ = nullptr;
+    bool coordinator_ = true;
+    bool aborted_ = false;
+    std::chrono::steady_clock::time_point start_, hardDeadline_, softDeadline_;
+    bool useTime_ = false;
+
+    SearchState& state(int ply) { return stack_[size_t(ply+6)]; }
+    const SearchState& state(int ply) const { return stack_[size_t(ply+6)]; }
+    int* continuationContext(int previousPiece, int previousTo);
+    void recordNode();
     bool shouldStop();
+    bool softTimeExpired() const;
     int evaluate(const Board& b);
-    int qsearch(Board& b, int alpha, int beta, int ply);
-    int alphaBeta(Board& b, int depth, int alpha, int beta, int ply, bool pvNode, bool allowNull);
-    int moveScore(const Board& b, Move m, Move ttMove, int ply) const;
+    int quiesce(Board& b, int alpha, int beta, int ply);
+    int mainSearch(Board& b, int depth, int alpha, int beta, int ply, bool cutNode);
     int scoreToTT(int s, int ply) const;
     int scoreFromTT(int s, int ply) const;
+    int quietHistory(Move m) const;
+    int captureHistoryValue(const Board& b, Move m) const;
+    void updateHistoryValue(int& entry, int bonus);
+    void updateContinuationHistories(int ply, int depth, const Board& board, Move move, const std::vector<Move>& quiets);
+    int movePickerScore(const Board& b, Move m, Move killer, int ply,
+                        const std::array<int*,6>& continuation, bool qsearch) const;
+    std::vector<Move> pickMoves(Board& b, Move ttMove, Move killer, int ply,
+                                const std::array<int*,6>& continuation, bool qsearch, bool inCheck);
+    void buildReductionTable();
 };
 
 int runPerft(Board board, int depth);

@@ -5,42 +5,202 @@
 #include <mutex>
 #include <iomanip>
 #include <cstring>
+#include <cmath>
 
 using namespace serendipity;
 namespace {
 std::mutex outputMutex;
 void out(const std::string& s){std::lock_guard<std::mutex> lock(outputMutex);std::cout<<s<<std::endl;}
-std::string scoreText(int score){
-    std::ostringstream s;
-    if(std::abs(score)>MATE-256){int plies=MATE-std::abs(score);int mate=(plies+1)/2;if(score<0)mate=-mate;s<<"mate "<<mate;}
-    else s<<"cp "<<score;
-    return s.str();
+struct WdlParameters { double a; double b; };
+WdlParameters calculateWdlParameters(const Board& board) {
+    static constexpr double as[] = {-278.87388531, 792.92105507, -790.09312301, 502.89054650};
+    static constexpr double bs[] = {-84.42811086, 271.38296047, -230.42218354, 118.07436762};
+    int material = 0;
+    for (Piece piece : board.squares) {
+        if (piece == EMPTY) continue;
+        switch (typeOf(piece)) {
+            case PAWN: material += 1; break;
+            case KNIGHT: case BISHOP: material += 3; break;
+            case ROOK: material += 5; break;
+            case QUEEN: material += 9; break;
+            case KING: break;
+        }
+    }
+    const double m = double(std::clamp(material, 17, 78)) / 58.0;
+    return {((as[0] * m + as[1]) * m + as[2]) * m + as[3],
+            ((bs[0] * m + bs[1]) * m + bs[2]) * m + bs[3]};
 }
-SearchLimits parseGo(const std::vector<std::string>& t,Color side){
+int wdlWinRate(int score, const WdlParameters& p) {
+    return int(0.5 + 1000.0 / (1.0 + std::exp((p.a - double(score)) / p.b)));
+}
+void printInfo(const SearchInfo& info, const Board& root) {
+    std::ostringstream outLine;
+    const WdlParameters p = calculateWdlParameters(root);
+    if (std::abs(info.score) < MATE - MAX_PLY) {
+        const int normalized = int(std::llround((100.0 * double(info.score)) / p.a));
+        const int win = wdlWinRate(info.score, p);
+        const int loss = wdlWinRate(-info.score, p);
+        const int draw = 1000 - win - loss;
+        outLine << "info depth " << info.depth << " seldepth " << info.seldepth
+                << " nodes " << info.nodes << " nps "
+                << (info.timeMs > 0 ? info.nodes * 1000 / uint64_t(info.timeMs) : info.nodes * 1000)
+                << " hashfull " << info.hashfull << " score cp " << normalized
+                << " wdl " << win << ' ' << draw << ' ' << loss << " time " << info.timeMs << " pv";
+    } else {
+        const int mateInPly = MATE - std::abs(info.score);
+        const int mateValue = (mateInPly % 2 != 0) ? (mateInPly + 1) / 2 : -mateInPly / 2;
+        const int win = mateValue < 0 ? 0 : 1000;
+        const int loss = mateValue < 0 ? 1000 : 0;
+        outLine << "info depth " << info.depth << " seldepth " << info.seldepth
+                << " nodes " << info.nodes << " nps "
+                << (info.timeMs > 0 ? info.nodes * 1000 / uint64_t(info.timeMs) : info.nodes * 1000)
+                << " hashfull " << info.hashfull << " score mate " << mateValue
+                << " wdl " << win << " 0 " << loss << " time " << info.timeMs << " pv";
+    }
+    for (Move move : info.pv) outLine << ' ' << Board::moveToUci(move);
+    out(outLine.str());
+}
+
+SearchLimits parseGo(const std::vector<std::string>& t, Color side, int moveOverhead) {
     SearchLimits l;
-    for(size_t i=1;i<t.size();++i){
-        auto number=[&](int64_t& v){if(i+1<t.size()){try{v=std::stoll(t[++i]);}catch(...){v=-1;}}};
-        if(t[i]=="wtime")number(l.wtime);else if(t[i]=="btime")number(l.btime);
-        else if(t[i]=="winc")number(l.winc);else if(t[i]=="binc")number(l.binc);
-        else if(t[i]=="movetime")number(l.movetime);else if(t[i]=="nodes")number(l.nodes);
-        else if(t[i]=="movestogo"){int64_t v=l.movestogo;number(v);l.movestogo=int(std::max<int64_t>(1,v));}
-        else if(t[i]=="depth"){int64_t v=l.depth;number(v);l.depth=int(std::clamp<int64_t>(v,1,MAX_PLY-1));}
-        else if(t[i]=="infinite"||t[i]=="ponder")l.infinite=true;
+    // Java UCI initializes go with a deliberately very large clock unless
+    // wtime/btime/movetime is supplied. Preserve that behavior (and its
+    // TimeManager's Java-style narrowing semantics in Searcher::search).
+    constexpr int64_t JAVA_UNTIMED_CLOCK_MS = 157680000000LL;
+    l.wtime = l.btime = JAVA_UNTIMED_CLOCK_MS;
+    l.moveOverheadMs = moveOverhead;
+    for (size_t i = 1; i < t.size(); ++i) {
+        auto number = [&](int64_t& v) {
+            if (i + 1 < t.size()) {
+                try { v = std::stoll(t[++i]); } catch (...) { v = -1; }
+            }
+        };
+        if (t[i] == "wtime") number(l.wtime);
+        else if (t[i] == "btime") number(l.btime);
+        else if (t[i] == "winc") number(l.winc);
+        else if (t[i] == "binc") number(l.binc);
+        else if (t[i] == "movetime") {
+            int64_t v = -1; number(v);
+            l.movetime = v;
+            l.wtime = l.btime = v;
+            l.winc = l.binc = 0;
+            l.movestogo = -1;
+        } else if (t[i] == "nodes") number(l.nodes);
+        else if (t[i] == "movestogo") {
+            int64_t v = 0; number(v);
+            l.movestogo = int(std::clamp<int64_t>(v, -1, std::numeric_limits<int>::max()));
+        } else if (t[i] == "depth") {
+            int64_t v = l.depth; number(v);
+            l.depth = int(std::clamp<int64_t>(v, 1, MAX_PLY - 1));
+            l.wtime = l.btime = JAVA_UNTIMED_CLOCK_MS;
+            break;
+        } else if (t[i] == "infinite" || t[i] == "ponder") {
+            l.infinite = true;
+            l.wtime = l.btime = JAVA_UNTIMED_CLOCK_MS;
+        }
     }
     return l;
 }
-void printInfo(const SearchInfo& i){
-    std::ostringstream s;uint64_t nps=i.timeMs>0?i.nodes*1000/uint64_t(i.timeMs):i.nodes*1000;
-    s<<"info depth "<<i.depth<<" seldepth "<<i.seldepth<<" score "<<scoreText(i.score)
-     <<" nodes "<<i.nodes<<" nps "<<nps<<" time "<<i.timeMs<<" pv";
-    for(Move m:i.pv)s<<' '<<Board::moveToUci(m);
-    out(s.str());
-}
+
 void printPerft(Board b,int depth){
     if(depth<=0){out("Nodes searched: 1");return;}
     std::vector<Move> moves;b.generateLegal(moves);uint64_t total=0;
     for(Move m:moves){Undo u;b.makeMove(m,u);uint64_t n=b.perft(depth-1);b.unmakeMove(m,u);total+=n;out(Board::moveToUci(m)+":\t"+std::to_string(n));}
     out("Nodes searched:\t"+std::to_string(total));
+}
+
+const std::vector<std::string> benchPositions = {
+    R"FEN(rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1)FEN",
+    R"FEN(r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 10)FEN",
+    R"FEN(8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 11)FEN",
+    R"FEN(4rrk1/pp1n3p/3q2pQ/2p1pb2/2PP4/2P3N1/P2B2PP/4RRK1 b - - 7 19)FEN",
+    R"FEN(rq3rk1/ppp2ppp/1bnpb3/3N2B1/3NP3/7P/PPPQ1PP1/2KR3R w - - 7 14 moves d4e6)FEN",
+    R"FEN(r1bq1r1k/1pp1n1pp/1p1p4/4p2Q/4Pp2/1BNP4/PPP2PPP/3R1RK1 w - - 2 14 moves g2g4)FEN",
+    R"FEN(r3r1k1/2p2ppp/p1p1bn2/8/1q2P3/2NPQN2/PPP3PP/R4RK1 b - - 2 15)FEN",
+    R"FEN(r1bbk1nr/pp3p1p/2n5/1N4p1/2Np1B2/8/PPP2PPP/2KR1B1R w kq - 0 13)FEN",
+    R"FEN(r1bq1rk1/ppp1nppp/4n3/3p3Q/3P4/1BP1B3/PP1N2PP/R4RK1 w - - 1 16)FEN",
+    R"FEN(4r1k1/r1q2ppp/ppp2n2/4P3/5Rb1/1N1BQ3/PPP3PP/R5K1 w - - 1 17)FEN",
+    R"FEN(2rqkb1r/ppp2p2/2npb1p1/1N1Nn2p/2P1PP2/8/PP2B1PP/R1BQK2R b KQ - 0 11)FEN",
+    R"FEN(r1bq1r1k/b1p1npp1/p2p3p/1p6/3PP3/1B2NN2/PP3PPP/R2Q1RK1 w - - 1 16)FEN",
+    R"FEN(3r1rk1/p5pp/bpp1pp2/8/q1PP1P2/b3P3/P2NQRPP/1R2B1K1 b - - 6 22)FEN",
+    R"FEN(r1q2rk1/2p1bppp/2Pp4/p6b/Q1PNp3/4B3/PP1R1PPP/2K4R w - - 2 18)FEN",
+    R"FEN(4k2r/1pb2ppp/1p2p3/1R1p4/3P4/2r1PN2/P4PPP/1R4K1 b - - 3 22)FEN",
+    R"FEN(3q2k1/pb3p1p/4pbp1/2r5/PpN2N2/1P2P2P/5PP1/Q2R2K1 b - - 4 26)FEN",
+    R"FEN(6k1/6p1/6Pp/ppp5/3pn2P/1P3K2/1PP2P2/3N4 b - - 0 1)FEN",
+    R"FEN(3b4/5kp1/1p1p1p1p/pP1PpP1P/P1P1P3/3KN3/8/8 w - - 0 1)FEN",
+    R"FEN(2K5/p7/7P/5pR1/8/5k2/r7/8 w - - 0 1 moves g5g6 f3e3 g6g5 e3f3)FEN",
+    R"FEN(8/6pk/1p6/8/PP3p1p/5P2/4KP1q/3Q4 w - - 0 1)FEN",
+    R"FEN(7k/3p2pp/4q3/8/4Q3/5Kp1/P6b/8 w - - 0 1)FEN",
+    R"FEN(8/2p5/8/2kPKp1p/2p4P/2P5/3P4/8 w - - 0 1)FEN",
+    R"FEN(8/1p3pp1/7p/5P1P/2k3P1/8/2K2P2/8 w - - 0 1)FEN",
+    R"FEN(8/pp2r1k1/2p1p3/3pP2p/1P1P1P1P/P5KR/8/8 w - - 0 1)FEN",
+    R"FEN(8/3p4/p1bk3p/Pp6/1Kp1PpPp/2P2P1P/2P5/5B2 b - - 0 1)FEN",
+    R"FEN(5k2/7R/4P2p/5K2/p1r2P1p/8/8/8 b - - 0 1)FEN",
+    R"FEN(6k1/6p1/P6p/r1N5/5p2/7P/1b3PP1/4R1K1 w - - 0 1)FEN",
+    R"FEN(1r3k2/4q3/2Pp3b/3Bp3/2Q2p2/1p1P2P1/1P2KP2/3N4 w - - 0 1)FEN",
+    R"FEN(6k1/4pp1p/3p2p1/P1pPb3/R7/1r2P1PP/3B1P2/6K1 w - - 0 1)FEN",
+    R"FEN(8/3p3B/5p2/5P2/p7/PP5b/k7/6K1 w - - 0 1)FEN",
+    R"FEN(5rk1/q6p/2p3bR/1pPp1rP1/1P1Pp3/P3B1Q1/1K3P2/R7 w - - 93 90)FEN",
+    R"FEN(4rrk1/1p1nq3/p7/2p1P1pp/3P2bp/3Q1Bn1/PPPB4/1K2R1NR w - - 40 21)FEN",
+    R"FEN(r3k2r/3nnpbp/q2pp1p1/p7/Pp1PPPP1/4BNN1/1P5P/R2Q1RK1 w kq - 0 16)FEN",
+    R"FEN(3Qb1k1/1r2ppb1/pN1n2q1/Pp1Pp1Pr/4P2p/4BP2/4B1R1/1R5K b - - 11 40)FEN",
+    R"FEN(4k3/3q1r2/1N2r1b1/3ppN2/2nPP3/1B1R2n1/2R1Q3/3K4 w - - 5 1)FEN",
+    R"FEN(8/8/8/8/5kp1/P7/8/1K1N4 w - - 0 1)FEN",
+    R"FEN(8/8/8/5N2/8/p7/8/2NK3k w - - 0 1)FEN",
+    R"FEN(8/3k4/8/8/8/4B3/4KB2/2B5 w - - 0 1)FEN",
+    R"FEN(8/8/1P6/5pr1/8/4R3/7k/2K5 w - - 0 1)FEN",
+    R"FEN(8/2p4P/8/kr6/6R1/8/8/1K6 w - - 0 1)FEN",
+    R"FEN(8/8/3P3k/8/1p6/8/1P6/1K3n2 b - - 0 1)FEN",
+    R"FEN(8/R7/2q5/8/6k1/8/1P5p/K6R w - - 0 124)FEN",
+    R"FEN(6k1/3b3r/1p1p4/p1n2p2/1PPNpP1q/P3Q1p1/1R1RB1P1/5K2 b - - 0 1)FEN",
+    R"FEN(r2r1n2/pp2bk2/2p1p2p/3q4/3PN1QP/2P3R1/P4PP1/5RK1 w - - 0 1)FEN",
+    R"FEN(8/8/8/8/8/6k1/6p1/6K1 w - -)FEN",
+    R"FEN(7k/7P/6K1/8/3B4/8/8/8 b - -)FEN",
+};
+
+void runBench(std::vector<std::unique_ptr<Searcher>>& searchers, TranspositionTable& tt, int depth) {
+    if (searchers.empty()) return;
+    const auto start = std::chrono::steady_clock::now();
+    uint64_t totalNodes = 0;
+    for (const std::string& test : benchPositions) {
+        const size_t movesAt = test.find(" moves ");
+        const std::string fen = test.substr(0, movesAt);
+        Board position;
+        if (!position.setFen(fen)) {
+            out("info string bench skipped invalid FEN: " + fen);
+            continue;
+        }
+        if (movesAt != std::string::npos) {
+            std::istringstream moveStream(test.substr(movesAt + 7));
+            std::string move;
+            while (moveStream >> move) {
+                if (!position.applyUciMove(move)) {
+                    out("info string bench skipped illegal move " + move + " in " + fen);
+                    break;
+                }
+            }
+        }
+        SearchLimits limits;
+        limits.depth = std::clamp(depth, 1, MAX_PLY - 1);
+        limits.movestogo = 1;
+        limits.wtime = limits.btime = std::numeric_limits<int>::max();
+        limits.winc = limits.binc = std::numeric_limits<int>::max();
+        limits.moveOverheadMs = 100;
+        std::atomic<bool> stop{false};
+        std::atomic<uint64_t> nodes{0};
+        const Move best = searchers[0]->search(position, limits,
+            [&](const SearchInfo& info) { printInfo(info, position); }, stop, true, &nodes);
+        totalNodes += searchers[0]->nodes();
+        out("bestmove " + (best.valid() ? Board::moveToUci(best) : std::string("0000")));
+    }
+    const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - start).count();
+    const uint64_t nps = elapsed > 0 ? totalNodes * 1000000000ULL / uint64_t(elapsed) : totalNodes * 1000ULL;
+    out("Total time (ms): " + std::to_string(elapsed / 1000000));
+    out("Nodes searched: " + std::to_string(totalNodes));
+    out("Nodes/second: " + std::to_string(nps));
+    for (auto& searcher : searchers) searcher->reset();
+    (void)tt;
 }
 bool selfTest(){
     struct Case{const char* fen;int depth;uint64_t expected;};
@@ -76,71 +236,217 @@ bool selfTestNetwork(const std::string& path){
     if(!p.applyUciMove("a7a8q")) return false;
     promotion.push(old,wk,bk,p);
     if(!check(p,promotion))return false;
-    std::cout<<"NNUE load and incremental accumulator checks passed; eval="<<net.evaluate(b,acc.current())<<std::endl;
+
+    // Exercise Java AccumulatorCache behavior: return to previously-used king
+    // buckets after the board has changed, and verify the cached delta update
+    // against a full network refresh each time.
+    const char* cacheFens[] = {
+        "k7/8/8/8/8/8/8/4K3 w - - 0 1",
+        "k7/8/8/8/8/4K3/8/8 w - - 0 1",
+        "k7/8/8/8/4K3/8/8/8 w - - 0 1",
+        "k7/8/8/8/8/8/4K3/8 w - - 0 1",
+        "k7/8/8/8/8/8/8/3K4 w - - 0 1",
+        "k7/8/8/8/8/8/8/2K5 w - - 0 1",
+        "k7/8/8/8/8/8/8/4K3 w - - 0 1",
+        "k7/8/8/8/8/8/8/4K3 b - - 0 1"
+    };
+    Board cachedBoard; AccumulatorStack cached(net);
+    for (const char* fen : cacheFens) {
+        if (!cachedBoard.setFen(fen)) return false;
+        cached.init(cachedBoard);
+        if (!check(cachedBoard, cached)) return false;
+    }
+    std::cout<<"NNUE load, incremental accumulator and king-bucket cache checks passed; eval="<<net.evaluate(b,acc.current())<<std::endl;
     return true;
 }
 }
 
-int main(int argc,char** argv){
-    if(argc>=3&&std::string(argv[1])=="--nnue-test")return selfTestNetwork(argv[2])?0:1;
-    if(argc>=2&&std::string(argv[1])=="--perft"){
-        Board b;int depth=argc>=3?std::stoi(argv[2]):4;
-        if(argc>=4){std::string fen;for(int i=3;i<argc;++i){if(i>3)fen+=' ';fen+=argv[i];}if(!b.setFen(fen)){std::cerr<<"Invalid FEN\n";return 2;}}
-        auto t0=std::chrono::steady_clock::now();uint64_t n=b.perft(depth);auto ms=std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-t0).count();
-        std::cout<<"Nodes searched: "<<n<<"\nTime spent (ms): "<<ms<<"\nNodes per second: "<<(ms? n*1000/uint64_t(ms):n*1000)<<std::endl;return 0;
+int main(int argc, char** argv) {
+    if (argc >= 3 && std::string(argv[1]) == "--nnue-test")
+        return selfTestNetwork(argv[2]) ? 0 : 1;
+    if (argc >= 2 && std::string(argv[1]) == "--perft") {
+        Board b;
+        const int depth = argc >= 3 ? std::stoi(argv[2]) : 4;
+        if (argc >= 4) {
+            std::string fen;
+            for (int i = 3; i < argc; ++i) { if (i > 3) fen += ' '; fen += argv[i]; }
+            if (!b.setFen(fen)) { std::cerr << "Invalid FEN\n"; return 2; }
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        const uint64_t n = b.perft(depth);
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        std::cout << "Nodes searched: " << n << "\nTime spent (ms): " << ms
+                  << "\nNodes per second: " << (ms ? n * 1000 / uint64_t(ms) : n * 1000) << std::endl;
+        return 0;
     }
-    if(argc>=2&&std::string(argv[1])=="--selftest")return selfTest()?0:1;
+    if (argc >= 2 && std::string(argv[1]) == "--selftest") return selfTest() ? 0 : 1;
 
-    Network network;std::string netError;
-    bool netOk=network.load("",netError);
-    if(!netOk)std::cerr<<"info string NNUE not loaded: "<<netError<<" (perft remains available)\n";
-    Board board;TranspositionTable tt;tt.resize(4);
-    std::atomic<bool> stop{false};std::thread worker;
-    int hashMb=4;std::string nnueFile="net2.nnue";
-    auto joinWorker=[&](){if(worker.joinable()){stop.store(true);worker.join();}stop.store(false);};
-    std::string line;
-    while(std::getline(std::cin,line)){
-        std::istringstream iss(line);std::vector<std::string> tok;std::string v;while(iss>>v)tok.push_back(v);if(tok.empty())continue;
-        const std::string& cmd=tok[0];
-        if(cmd=="uci"){
-            out("id name Serendipity C++ Native");out("id author Shawn Xu / native port");
-            out("option name Hash type spin default 4 min 1 max 4096");
-            out("option name Threads type spin default 1 min 1 max 1");
-            out("option name NNUEFile type string default net2.nnue");out("uciok");
-        } else if(cmd=="isready")out("readyok");
-        else if(cmd=="quit"){joinWorker();break;}
-        else if(cmd=="stop"){joinWorker();}
-        else if(cmd=="ucinewgame"){joinWorker();tt.clear();board=Board();}
-        else if(cmd=="setoption"){
-            joinWorker();std::string name,value;size_t n=0;
-            for(size_t i=1;i<tok.size();++i){if(tok[i]=="name"){n=i+1;while(n<tok.size()&&tok[n]!="value"){if(!name.empty())name+=' ';name+=tok[n++];}if(n<tok.size()&&tok[n]=="value")++n;for(;n<tok.size();++n){if(!value.empty())value+=' ';value+=tok[n];}break;}}
-            if(name=="Hash"){try{hashMb=std::clamp(std::stoi(value),1,4096);tt.resize(hashMb);}catch(...){out("info string invalid Hash value");}}
-            else if(name=="Threads"){if(value!="1")out("info string native build currently supports Threads=1");}
-            else if(name=="NNUEFile"){nnueFile=value;netOk=network.load(nnueFile,netError);if(!netOk)out("info string NNUE load failed: "+netError);}
-        } else if(cmd=="position"){
-            joinWorker();size_t i=1;
-            if(i<tok.size()&&tok[i]=="startpos"){board=Board();++i;}
-            else if(i<tok.size()&&tok[i]=="fen"){
-                ++i;std::string fen;
-                for(int n=0;n<6&&i<tok.size()&&tok[i]!="moves";++n,++i){if(!fen.empty())fen+=' ';fen+=tok[i];}
-                if(!board.setFen(fen))out("info string invalid FEN");
-            }
-            if(i<tok.size()&&tok[i]=="moves"){
-                ++i;for(;i<tok.size();++i)if(!board.applyUciMove(tok[i])){out("info string illegal move in position: "+tok[i]);break;}
-            }
-        } else if(cmd=="go"){
-            joinWorker();if(!netOk){out("info string ERROR: NNUE network is required for search");out("bestmove 0000");continue;}
-            SearchLimits limits=parseGo(tok,board.side);Board root=board;stop.store(false);
-            worker=std::thread([&,root,limits]() mutable {
-                Searcher searcher(network,tt);
-                Move best=searcher.search(root,limits,printInfo,stop);
-                out("bestmove "+(best.valid()?Board::moveToUci(best):std::string("0000")));
-            });
-        } else if(cmd=="perft"){
-            joinWorker();int depth=tok.size()>1?std::max(0,std::stoi(tok[1])):4;printPerft(board,depth);
-        } else if(cmd=="eval"){
-            joinWorker();if(!netOk){out("info string NNUE network is required for eval");continue;}AccumulatorStack acc(network);acc.init(board);out("info string eval "+std::to_string(network.evaluate(board,acc.current())));
-        } else if(cmd=="d")out(board.fen());
+    Network network;
+    std::string netError;
+    bool netOk = network.load("", netError);
+    if (!netOk) std::cerr << "info string NNUE not loaded: " << netError << " (perft remains available)\n";
+
+    Board board;
+    TranspositionTable tt;
+    tt.resize(4);
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> totalNodes{0};
+    std::thread worker;
+    int hashMb = 4;
+    int moveOverhead = 100;
+    int requestedThreads = 1;
+    const std::string defaultNnue = "embedded.nnue";
+    std::string nnueFile = defaultNnue;
+    std::vector<std::unique_ptr<Searcher>> searchers;
+
+    const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+    const int maxThreads = int(std::min(256u, hw));
+    auto rebuildSearchers = [&]() {
+        searchers.clear();
+        const int actual = std::clamp(requestedThreads, 1, maxThreads);
+        searchers.reserve(size_t(actual));
+        for (int i = 0; i < actual; ++i) searchers.emplace_back(std::make_unique<Searcher>(network, tt));
+        if (actual != requestedThreads)
+            out("info string Threads capped to " + std::to_string(actual) + " by available hardware/runtime limit");
+    };
+    rebuildSearchers();
+    if (argc >= 2 && std::string(argv[1]) == "bench") {
+        if (!netOk) { std::cerr << "NNUE network is required for bench\n"; return 1; }
+        const int depth = argc >= 3 ? std::stoi(argv[2]) : 10;
+        runBench(searchers, tt, depth);
+        return 0;
     }
-    joinWorker();return 0;
+
+    auto joinWorker = [&]() {
+        if (worker.joinable()) { stop.store(true, std::memory_order_relaxed); worker.join(); }
+        stop.store(false, std::memory_order_relaxed);
+    };
+    std::string line;
+    while (std::getline(std::cin, line)) {
+        std::istringstream iss(line);
+        std::vector<std::string> tok;
+        std::string v;
+        while (iss >> v) tok.push_back(v);
+        if (tok.empty()) continue;
+        const std::string& cmd = tok[0];
+
+        if (cmd == "uci") {
+            out("id name Serendipity");
+            out("id author Shawn Xu");
+            out("option name nnuefile type string default embedded.nnue");
+            out("option name Threads type spin default 1 min 1 max 1048576");
+            out("option name Hash type spin default 4 min 1 max 32768");
+            out("option name Move_Overhead type spin default 100 min 0 max 30000");
+            out("uciok");
+        } else if (cmd == "isready") {
+            out("readyok");
+        } else if (cmd == "quit") {
+            joinWorker();
+            break;
+        } else if (cmd == "stop") {
+            joinWorker();
+        } else if (cmd == "ucinewgame") {
+            joinWorker();
+            tt.clear();
+            board = Board();
+            for (auto& searcher : searchers) searcher->reset();
+        } else if (cmd == "setoption") {
+            joinWorker();
+            std::string name, value;
+            for (size_t i = 1; i < tok.size(); ++i) {
+                if (tok[i] == "name") {
+                    ++i;
+                    for (; i < tok.size() && tok[i] != "value"; ++i) { if (!name.empty()) name += ' '; name += tok[i]; }
+                    if (i < tok.size() && tok[i] == "value") ++i;
+                    for (; i < tok.size(); ++i) { if (!value.empty()) value += ' '; value += tok[i]; }
+                    break;
+                }
+            }
+            try {
+                if (name == "Hash") {
+                    hashMb = std::clamp(std::stoi(value), 1, 32768);
+                    tt.resize(hashMb);
+                } else if (name == "Threads") {
+                    requestedThreads = std::clamp(std::stoi(value), 1, 1048576);
+                    rebuildSearchers();
+                } else if (name == "Move_Overhead") {
+                    moveOverhead = std::clamp(std::stoi(value), 0, 30000);
+                } else if (name == "nnuefile") {
+                    nnueFile = value.empty() ? defaultNnue : value;
+                    netOk = network.load(nnueFile == defaultNnue ? "" : nnueFile, netError);
+                    if (!netOk) out("info string NNUE load failed: " + netError);
+                    else { rebuildSearchers(); for (auto& searcher : searchers) searcher->reset(); }
+                }
+            } catch (...) { out("info string invalid value for option " + name); }
+        } else if (cmd == "position") {
+            joinWorker();
+            size_t i = 1;
+            if (i < tok.size() && tok[i] == "startpos") { board = Board(); ++i; }
+            else if (i < tok.size() && tok[i] == "fen") {
+                ++i;
+                std::string fen;
+                for (int n = 0; n < 6 && i < tok.size() && tok[i] != "moves"; ++n, ++i) {
+                    if (!fen.empty()) fen += ' ';
+                    fen += tok[i];
+                }
+                if (!board.setFen(fen)) out("info string invalid FEN");
+            }
+            if (i < tok.size() && tok[i] == "moves") {
+                ++i;
+                for (; i < tok.size(); ++i)
+                    if (!board.applyUciMove(tok[i])) { out("info string illegal move in position: " + tok[i]); break; }
+            }
+        } else if (cmd == "go") {
+            joinWorker();
+            if (!netOk) { out("info string ERROR: NNUE network is required for search"); out("bestmove 0000"); continue; }
+            SearchLimits limits = parseGo(tok, board.side, moveOverhead);
+            Board root = board;
+            stop.store(false, std::memory_order_relaxed);
+            totalNodes.store(0, std::memory_order_relaxed);
+            worker = std::thread([&, root, limits]() mutable {
+                std::vector<std::thread> helpers;
+                helpers.reserve(searchers.size() > 0 ? searchers.size() - 1 : 0);
+                for (size_t i = 1; i < searchers.size(); ++i) {
+                    helpers.emplace_back([&, i, root, limits]() mutable {
+                        searchers[i]->search(root, limits, {}, stop, false, &totalNodes);
+                    });
+                }
+                Move best = searchers[0]->search(root, limits,
+                    [&](const SearchInfo& info) { printInfo(info, root); }, stop, true, &totalNodes);
+                stop.store(true, std::memory_order_relaxed);
+                for (auto& helper : helpers) if (helper.joinable()) helper.join();
+                out("bestmove " + (best.valid() ? Board::moveToUci(best) : std::string("0000")));
+            });
+        } else if (cmd == "bench") {
+            joinWorker();
+            if (!netOk) { out("info string NNUE network is required for bench"); continue; }
+            const int depth = tok.size() > 1 ? std::stoi(tok[1]) : 10;
+            runBench(searchers, tt, depth);
+            tt.clear();
+        } else if (cmd == "perft") {
+            joinWorker();
+            const int depth = tok.size() > 1 ? std::max(0, std::stoi(tok[1])) : 4;
+            printPerft(board, depth);
+        } else if (cmd == "eval") {
+            joinWorker();
+            if (!netOk) { out("info string NNUE network is required for eval"); continue; }
+            AccumulatorStack acc(network); acc.init(board);
+            out("info string eval " + std::to_string(network.evaluate(board, acc.current())));
+        } else if (cmd == "d") {
+            out(board.fen());
+        } else if (cmd == "option") {
+            out("option name nnuefile type string default embedded.nnue");
+            out("option name Threads type spin default 1 min 1 max 1048576");
+            out("option name Hash type spin default 4 min 1 max 32768");
+            out("option name Move_Overhead type spin default 100 min 0 max 30000");
+        } else if (cmd == "showvalues") {
+            out("nnuefile value " + nnueFile);
+            out("Threads value " + std::to_string(requestedThreads));
+            out("Hash value " + std::to_string(hashMb));
+            out("Move_Overhead value " + std::to_string(moveOverhead));
+        }
+    }
+    joinWorker();
+    return 0;
 }

@@ -132,10 +132,49 @@ int Network::evaluate(const Board& board,const std::array<std::array<int16_t,HID
     return eval;
 }
 
-void AccumulatorStack::init(const Board& board) { ply_=0;net_.refresh(board,WHITE,stack_[0][WHITE].data());net_.refresh(board,BLACK,stack_[0][BLACK].data()); }
-void AccumulatorStack::push(const std::array<Piece,64>& oldSquares,int oldWhiteKing,int oldBlackKing,const Board& newBoard) {
-    if(ply_>=MAX_PLY) return;
-    ++ply_;net_.update(oldSquares,oldWhiteKing,newBoard,WHITE,stack_[ply_-1][WHITE].data(),stack_[ply_][WHITE].data());
-    net_.update(oldSquares,oldBlackKing,newBoard,BLACK,stack_[ply_-1][BLACK].data(),stack_[ply_][BLACK].data());
+void AccumulatorStack::loadFromCache(const Board& board, Color perspective, int16_t* out) {
+    CacheEntry& entry = cache_[size_t(perspective)][size_t(net_.bucket(board, perspective))];
+    if (!entry.valid) {
+        net_.refresh(board, perspective, entry.values.data());
+    } else {
+        // The cache entry is tied to one king-input bucket. Reapply only the
+        // piece-square differences since this bucket was last used, exactly
+        // like Java AccumulatorCache.updateFromCache().
+        std::array<int16_t,HIDDEN> updated{};
+        net_.update(entry.squares, entry.kingSquare, board, perspective,
+                    entry.values.data(), updated.data());
+        entry.values = updated;
+    }
+    entry.squares = board.squares;
+    entry.kingSquare = board.kingSquare(perspective);
+    entry.valid = true;
+    std::memcpy(out, entry.values.data(), sizeof(entry.values));
+}
+
+void AccumulatorStack::init(const Board& board) {
+    ply_ = 0;
+    loadFromCache(board, WHITE, stack_[0][WHITE].data());
+    loadFromCache(board, BLACK, stack_[0][BLACK].data());
+}
+
+void AccumulatorStack::push(const std::array<Piece,64>& oldSquares, int oldWhiteKing,
+                             int oldBlackKing, const Board& newBoard) {
+    if (ply_ >= MAX_PLY) return;
+    ++ply_;
+    for (Color perspective : {WHITE, BLACK}) {
+        const int oldKing = perspective == WHITE ? oldWhiteKing : oldBlackKing;
+        const int oldBucket = oldKing < 0 ? 0 :
+            inputMap[perspective == BLACK ? (oldKing ^ 56) : oldKing];
+        const int newBucket = net_.bucket(newBoard, perspective);
+        int16_t* destination = stack_[ply_][perspective].data();
+        if (oldBucket == newBucket) {
+            net_.update(oldSquares, oldKing, newBoard, perspective,
+                        stack_[ply_-1][perspective].data(), destination);
+        } else {
+            // When the king crosses a bucket boundary, use the matching cached
+            // accumulator rather than rebuilding all 768 input features.
+            loadFromCache(newBoard, perspective, destination);
+        }
+    }
 }
 }
