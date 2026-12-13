@@ -1,35 +1,40 @@
 # Native port changelog
 
-Original Java source files were not modified. The follow-up CMake repair uses the actual uploaded repository layout: the native C++ files are in the existing uppercase `Serendipity/` project folder, not lowercase `serendipity/`. The Android workflow now verifies that exact source layout and runs the official-network accumulator check after download.
+Original Java source files are preserved byte-for-byte. Native C++ sources remain flat in the existing uppercase `Serendipity/` directory.
 
-Native files and build metadata:
+## Files
 
 | File | Change |
 |---|---|
-| `CMakeLists.txt` | C++17 host/Android build; detects the repository’s actual uppercase `Serendipity/` native source folder (also accepts lowercase and flat layouts); optional embedded NNUE blob; CTest registration. |
-| `.github/workflows/build-android.yml` | Manual Android ARM64 NEON build using NDK r27c/API 24; downloads and validates the official `net2.nnue` with the native accumulator test, embeds it; validates ELF, static libc++, and NEON output. |
-| `Serendipity/engine.hpp` | Shared native engine, board, NNUE, UCI, TT, and search declarations. |
-| `Serendipity/chess.cpp` | Board/FEN state, Zobrist hashing, legal move generation, make/unmake, draw checks, UCI moves, perft. |
-| `Serendipity/nnue.cpp` | Java-layout NNUE loading, feature mapping, accumulator refresh/incremental updates, NEON inference. |
-| `Serendipity/search.cpp` | Transposition table, iterative deepening, alpha-beta/PVS, quiescence and move-ordering heuristics. |
-| `Serendipity/main.cpp` | UCI loop, options, time/node/depth parsing, perft and NNUE structural tests. |
+| `CMakeLists.txt` | C++17 host/Android build; detects uppercase, lowercase, or flat native source layouts; optional embedded NNUE blob; CTest registration. |
+| `.github/workflows/build-android.yml` | Manual Android ARM64 NEON build using NDK r27c/API 24; official network download/validation, embedded executable, ELF/static-libc++/NEON verification. |
+| `Serendipity/engine.hpp` | Native board, NNUE, UCI, search, history, accumulator, and atomic TT declarations. |
+| `Serendipity/chess.cpp` | Board/FEN state, Java-compatible Zobrist generation and incremental hash updates, legal move generation/order, non-mutating legality check, make/unmake, draw checks, UCI moves, perft. |
+| `Serendipity/nnue.cpp` | Java-layout NNUE loading, feature mapping, incremental accumulators, per-search seven-bucket cache per perspective, and NEON inference. |
+| `Serendipity/search.cpp` | Java-aligned TT payload/replacement, iterative deepening/aspiration, alpha-beta/PVS, quiescence, staged move ordering, histories, pruning/extensions/LMR, Lazy SMP, and Java-like time allocation. |
+| `Serendipity/main.cpp` | UCI loop/options, parsing, Java-compatible WDL/normalized score reporting, perft/NNUE validation, and the original 46-position benchmark. |
 | `Serendipity/network_blob.S.in` | Assembler template to embed the downloaded network into the executable. |
-| `README-NATIVE.md` | Native build instructions, supported UCI commands, and explicit porting limitations. |
-| `NATIVE-PORT-CHANGELOG.md` | Per-file change record. |
+| `README-NATIVE.md` | Native build/test instructions, restored-feature inventory, UCI support, limits, and Java-vs-C++ validation procedure. |
+| `NATIVE-PORT-CHANGELOG.md` | File-level record of native additions and restoration work. |
 
+## Follow-up fixes retained
 
-## Follow-up: NNUE workflow diagnostics
+- CMake source discovery recognizes the actual uppercase `Serendipity/` folder and common alternate layouts.
+- NNUE validation accepts the serialized payload plus trailing bytes, matching Java's read-then-close behavior; undersized payloads still fail.
+- Android workflow prints the downloaded network byte count and SHA-256 and performs the native network/accumulator validation before cross-compiling.
+- Android verification checks AArch64 PIE, static libc++, and actual vector-register disassembly rather than requiring only two specific SIMD mnemonics.
 
-- Removed the silent shell equality assertion on the downloaded network size.
-- The workflow now prints the exact downloaded byte count, expected native layout size, and SHA-256 before validating the network.
-- Split official NNUE loading/incremental-accumulator validation into its own step, preserving the C++ loader error output and returning its failure code.
-- This distinguishes download/size mismatch from NNUE parsing or accumulator-validation failures; it does not bypass the native loader's exact-size validation.
+## Search and compatibility restoration
 
+- Restored/ported the original search pipeline's pruning and extension conditions, SEE thresholds, history gravity updates, killer handling, continuation histories at plies 1/2/4/6, TT move/capture/quiet selection, LMR/re-search behavior, and null-move verification.
+- Matched Java's 10-byte logical TT entry layout, key signature fragment, depth encoding, replacement rule, and hashfull sampling. Atomic fragments are used in C++ to avoid undefined data races across Lazy SMP workers while retaining the same logical layout.
+- Matched Java Zobrist PRNG seed/index mapping and incremental hash deltas for normal moves, captures, en passant, promotions, castling, side-to-move, castling rights, and null moves.
+- Ported Java AccumulatorCache behavior: seven king-bucket accumulators per perspective, cached piece-square snapshots, and cache-delta updates when a search reaches/revisits a king bucket. A fresh cache is created per search invocation, matching Java AccumulatorStack lifecycle.
+- Added a non-mutating king-safety legality test so search does not make/unmake every pseudo-legal move just to reject illegal candidates.
+- Kept Searcher history tables alive across searches and reset them on `ucinewgame`, matching Java's thread-data lifecycle.
+- Ported Java's 46-position benchmark and WDL/normalized-centipawn UCI output formulas.
+- Corrected Java-compatible default clock and time-allocation conversions, including saturating double-to-int behavior.
 
-## NNUE trailing-byte compatibility fix
+## Validation notes
 
-| File | Change |
-|---|---|
-| `Serendipity/nnue.cpp` | Accepts files containing at least the 16,567,312-byte serialized tensor payload; ignores trailing bytes, matching the original Java loader's read-then-close behavior. Files shorter than the payload still fail with an explicit size error. |
-| `.github/workflows/build-android.yml` | Validates the minimum model payload, reports actual file size and trailing-byte count, and no longer treats valid trailing bytes as a download failure. |
-| `README-NATIVE.md` | Documents the 48-byte difference between the official file length and the Java model payload. |
+Host Release build, six perft reference cases, ASan/UBSan perft self-test, synthetic NNUE/incremental-accumulator/king-bucket-cache test, 46-position depth-1 benchmark, UCI depth-5 search, and two-thread depth-8 integration test passed in this restoration pass. Incremental hash and direct legality cross-checks were also run against independent reference paths. These tests do not prove identical Java/C++ search trees or playing strength. The updated Android binary and DroidFish runtime still need to be built/tested, followed by fixed-time Java-versus-C++ testing.
