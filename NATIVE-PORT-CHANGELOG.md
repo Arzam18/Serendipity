@@ -13,9 +13,11 @@ Original Java source files are preserved byte-for-byte. Native C++ sources remai
 | `Serendipity/nnue.cpp` | Java-layout NNUE loading, feature mapping, incremental accumulators, per-search seven-bucket cache per perspective, and NEON inference. |
 | `Serendipity/search.cpp` | Java-aligned TT payload/replacement, iterative deepening/aspiration, alpha-beta/PVS, quiescence, staged move ordering, histories, pruning/extensions/LMR, Lazy SMP, and Java-like time allocation. |
 | `Serendipity/main.cpp` | UCI loop/options, parsing, Java-compatible WDL/normalized score reporting, perft/NNUE validation, and the original 46-position benchmark. |
+| `Serendipity/uci_compat.hpp/.cpp` | Native `UCIOption`, `IntegerOption`, `StringOption`, registry and SPSA `Tunable` equivalents. |
 | `Serendipity/network_blob.S.in` | Assembler template to embed the downloaded network into the executable. |
 | `README-NATIVE.md` | Native build/test instructions, restored-feature inventory, UCI support, limits, and Java-vs-C++ validation procedure. |
 | `NATIVE-PORT-CHANGELOG.md` | File-level record of native additions and restoration work. |
+| `PORT-COVERAGE.md` | Class-by-class mapping for all 61 production Java source files, plus deliberate C++ API/ABI adaptations. |
 
 ## Follow-up fixes retained
 
@@ -38,3 +40,13 @@ Original Java source files are preserved byte-for-byte. Native C++ sources remai
 ## Validation notes
 
 Host Release build, six perft reference cases, ASan/UBSan perft self-test, synthetic NNUE/incremental-accumulator/king-bucket-cache test, 46-position depth-1 benchmark, UCI depth-5 search, and two-thread depth-8 integration test passed in this restoration pass. Incremental hash and direct legality cross-checks were also run against independent reference paths. These tests do not prove identical Java/C++ search trees or playing strength. The updated Android binary and DroidFish runtime still need to be built/tested, followed by fixed-time Java-versus-C++ testing.
+
+
+## Full-source API coverage pass
+
+- Added native option abstractions and registry corresponding to Java `UCIOption`, `IntegerOption`, `StringOption`, and developer `Tunable`. Integer parsing accepts Java's leading-plus syntax and clamps to the configured bounds.
+- Extended `MoveList` with Java-style `get`, `set`, `contains`, `indexOf`, boolean `add`/`addAll`, copy-constructor defaults, and coordinate-loading behavior. Coordinate text parsing now records syntactically valid moves without requiring legality, as Java does.
+- Matched Java empty-move string representation (`nonenone`) for `Move.toString()`/`MoveList.toString()`; UCI bestmove continues to use `0000`.
+- Matched `loadFromSan` append semantics and `StringUtil.afterSequence` index/empty handling.
+- Added `PORT-COVERAGE.md`, mapping all 61 original production Java classes and explicitly listing language-level API/ABI differences.
+- Removed the stale public `Move_Overhead` option from native documentation; the 100 ms internal time-manager constant remains as in Java.

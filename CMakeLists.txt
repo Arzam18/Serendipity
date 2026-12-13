@@ -39,7 +39,12 @@ add_executable(serendipity
     "${SERENDIPITY_NATIVE_DIR}/main.cpp"
     "${SERENDIPITY_NATIVE_DIR}/chess.cpp"
     "${SERENDIPITY_NATIVE_DIR}/nnue.cpp"
-    "${SERENDIPITY_NATIVE_DIR}/search.cpp")
+    "${SERENDIPITY_NATIVE_DIR}/search.cpp"
+    "${SERENDIPITY_NATIVE_DIR}/pesto.cpp"
+    "${SERENDIPITY_NATIVE_DIR}/compat.cpp"
+    "${SERENDIPITY_NATIVE_DIR}/move_list.cpp"
+    "${SERENDIPITY_NATIVE_DIR}/chess_api.cpp"
+    "${SERENDIPITY_NATIVE_DIR}/uci_compat.cpp")
 
 target_include_directories(serendipity PRIVATE "${SERENDIPITY_NATIVE_DIR}")
 target_compile_options(serendipity PRIVATE -O3 -Wall -Wextra -Wno-unused-parameter)

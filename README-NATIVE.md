@@ -4,11 +4,11 @@ The original Java project is retained in this repository without source edits. T
 
 ## Porting objective and status
 
-The C++ implementation is a language adaptation of the original Java engine, not a new search design. The native code now includes the original engine's principal search pipeline and its major heuristics: iterative deepening and aspiration windows, alpha-beta/PVS, quiescence, the transposition table's 10-byte logical entry layout and replacement policy, staged move ordering, TT move/captures/killer/quiet ordering, SEE capture ordering and pruning, reverse futility pruning, null-move pruning with high-depth verification, razoring, futility pruning, late-move pruning/reductions, singular extensions, butterfly/from-to history, capture history, 1/2/4/6-ply continuation history, killer moves, Lazy SMP, and the original time-allocation formula.
+The C++ implementation is a language adaptation of the original Java engine, not a new search design. See [`PORT-COVERAGE.md`](PORT-COVERAGE.md) for a class-by-class map of all 61 production Java source files to native equivalents and the explicitly documented language/ABI adaptations. The native code now includes the original engine's principal search pipeline and its major heuristics: iterative deepening and aspiration windows, alpha-beta/PVS, quiescence, the transposition table's 10-byte logical entry layout and replacement policy, staged move ordering, TT move/captures/killer/quiet ordering, SEE capture ordering and pruning, reverse futility pruning, null-move pruning with high-depth verification, razoring, futility pruning, late-move pruning/reductions, singular extensions, butterfly/from-to history, capture history, 1/2/4/6-ply continuation history, killer moves, Lazy SMP, and the original time-allocation formula.
 
 Additional compatibility work includes Java-compatible Zobrist key generation and incremental hash updates, Java-compatible WDL and normalized-centipawn UCI reporting, persistent per-thread history tables across searches, the original 46-position `bench` suite, FEN/UCI move handling, draw/repetition checks, and a non-mutating king-safety legality test. Move generation and perft are checked against standard reference positions.
 
-This is intended to preserve the Java engine's algorithms, heuristic formulas, search conditions, network layout, and UCI behavior while using C++ data structures and synchronization. It is **not yet a formal proof of 100% behavioral identity**: language-specific integer/overflow semantics, multi-thread scheduling, TT races, move-order tie behavior, and remaining implementation details can affect node counts and selected moves. The controlled comparison described below is still required before calling the two builds fully equivalent or claiming a strength result. Java-only diagnostic/debug helper classes are not needed by the standalone engine and are not separately reimplemented.
+This is intended to preserve the Java engine's algorithms, heuristic formulas, search conditions, network layout, and UCI behavior while using C++ data structures and synchronization. It is **not yet a formal proof of 100% behavioral identity**: language-specific integer/overflow semantics, multi-thread scheduling, TT races, move-order tie behavior, and remaining implementation details can affect node counts and selected moves. The controlled comparison described below is still required before calling the two builds fully equivalent or claiming a strength result. The Java diagnostic classes, option helpers and SPSA `Tunable` helper are represented by native debug and UCI compatibility utilities.
 
 ## Native implementation
 
@@ -20,7 +20,7 @@ This is intended to preserve the Java engine's algorithms, heuristic formulas, s
 - ARM64 Advanced SIMD (NEON) code for NNUE accumulator updates and output inference.
 - Java-style search histories and persistent Searcher state between moves; `ucinewgame` resets them.
 - Lazy SMP with a shared, atomic 10-byte-logical-entry transposition table.
-- Native UCI output includes depth, seldepth, nodes, nps, hashfull, normalized cp or mate, WDL, time, and PV.
+- Native UCI output includes depth, seldepth, nodes, nps, hashfull, normalized cp or mate, WDL, time, and PV. Generic `UCIOption`, `IntegerOption`, `StringOption`, registry and developer `Tunable` adapters are available in `uci_compat.hpp/.cpp`.
 
 ## Network
 
@@ -49,19 +49,19 @@ The manual GitHub Actions workflow is `.github/workflows/build-android.yml`. It 
 
 ## UCI support
 
-Implemented commands include `uci`, `isready`, `ucinewgame`, `position`, `go` (depth, movetime, nodes, clocks/increments, movestogo, infinite), `stop`, `quit`, `perft`, `eval`, `bench`, `option`, `showvalues`, and `d`. Options are `nnuefile`, `Threads`, `Hash`, and `Move_Overhead`. The requested thread count is capped to the available hardware/runtime limit (maximum 256 native workers), rather than attempting to create the Java option's theoretical maximum of 1,048,576 threads.
+Implemented commands include `uci`, `isready`, `ucinewgame`, `position`, `go` (depth, movetime, nodes, clocks/increments, movestogo, infinite), `stop`, `quit`, `perft`, `eval`, `bench`, `option`, `showvalues`, and `d`. Options are `nnuefile`, `Threads`, and `Hash`. The original 100 ms `Move_Overhead` remains an internal time-manager constant, as in Java; it is not exposed as a UCI option. The requested thread count is capped to the available hardware/runtime limit (maximum 256 native workers), rather than attempting to create the Java option's theoretical maximum of 1,048,576 threads.
 
 ## Validation completed for this restoration pass
 
-- Host Release CMake/Ninja build passes.
+- Fresh host Release CMake/Ninja configure and build passes.
 - All six bundled perft reference positions pass.
 - AddressSanitizer/UndefinedBehaviorSanitizer host build and perft self-test pass.
 - Synthetic non-zero-network NNUE loading, incremental accumulator parity, and king-bucket cache parity against full refresh pass.
 - The original 46-position bench completes at depth 1 and emits 46 `bestmove` records.
-- UCI handshake, WDL/normalized-score info output, depth-5 search, and a two-thread depth-8 search complete with a synthetic test network.
+- UCI handshake and `isready` protocol smoke test pass. Earlier integration validation also completed WDL/normalized-score info output, depth-5 one-thread search, and depth-8 two-thread search with a synthetic test network.
 - Incremental Zobrist hash was checked against full recomputation during move/undo and null-move sequences; direct legality was checked against the prior make/unmake legality test path.
 
-The current tests demonstrate internal consistency and compatibility behavior, not equivalence of playing strength. The official network was validated in the earlier successful Android workflow; this restoration pass used a synthetic all-zero network for deterministic local integration tests. The Android NDK build and on-device DroidFish tests must be rerun against this updated source.
+The current tests demonstrate internal consistency and API compatibility behavior, not equivalence of playing strength. The original Java source was not executed for a live side-by-side differential run in this build environment (Maven and the Java test dependencies are unavailable). The official network was validated in the earlier successful Android workflow; this restoration pass used a synthetic all-zero network for deterministic local integration tests. The Android NDK build and on-device DroidFish tests must be rerun against this updated source.
 
 ## Comparing Java and C++
 
