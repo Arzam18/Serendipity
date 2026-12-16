@@ -49,7 +49,7 @@ The manual GitHub Actions workflow is `.github/workflows/build-android.yml`. It 
 
 ## UCI support
 
-Implemented commands include `uci`, `isready`, `ucinewgame`, `position`, `go` (depth, movetime, nodes, clocks/increments, movestogo, infinite), `stop`, `quit`, `perft`, `eval`, `bench`, `option`, `showvalues`, and `d`. Options are `nnuefile`, `Threads`, and `Hash`. The original 100 ms `Move_Overhead` remains an internal time-manager constant, as in Java; it is not exposed as a UCI option. The requested thread count is capped to the available hardware/runtime limit (maximum 256 native workers), rather than attempting to create the Java option's theoretical maximum of 1,048,576 threads.
+Implemented commands include `uci`, `isready`, `ucinewgame`, `position`, `go` (depth, movetime, nodes, clocks/increments, movestogo, infinite), `stop`, `quit`, `perft`, `eval`, `bench`, `option`, `showvalues`, and `d`. Options are `nnuefile`, `Threads`, `Hash`, and `Move_Overhead` (default 100 ms, range 0–30000 ms), matching the original Java UCI interface. The requested thread count is capped to the available hardware/runtime limit (maximum 256 native workers), rather than attempting to create the Java option's theoretical maximum of 1,048,576 threads.
 
 ## Validation completed for this restoration pass
 

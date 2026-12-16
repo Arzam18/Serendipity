@@ -57,7 +57,7 @@ This file maps every production Java source class in `Serendipity/src/main/java`
 | `Search.SharedThreadData` | `engine.hpp`, `search.cpp` | Shared transposition table and atomic node/stop state. |
 | `Search.ThreadData` | `engine.hpp`, `search.cpp` | Persistent per-worker `Searcher` and history tables. |
 | `Search.ThreadManager` | `main.cpp`, `search.cpp` | Native worker creation, coordination, joining and reinitialization. |
-| `Search.TimeManager` | `search.cpp` | Original soft/hard time allocation and internal 100 ms overhead. |
+| `Search.TimeManager` | `search.cpp`, `main.cpp` | Original soft/hard time allocation and configurable `Move_Overhead` option (default 100 ms, range 0–30000). |
 | `Search.TimeOutException` | `engine.hpp`, `search.cpp` | Atomic stop/abort state and periodic stop polling replace exception unwinding. |
 | `Search.TranspositionTable` | `engine.hpp`, `search.cpp` | 10-byte logical entry layout, score/depth/bound encoding, probe/store and replacement behavior. Atomic storage fragments prevent native data races in Lazy SMP. |
 
@@ -66,7 +66,7 @@ This file maps every production Java source class in `Serendipity/src/main/java`
 | Original Java type | Native C++ implementation | Port treatment |
 |---|---|---|
 | `UCI.Bench` | `main.cpp`, embedded benchmark positions | Original 46-position suite. |
-| `UCI.IntegerOption`, `StringOption`, `UCIOption` | `uci_compat.hpp/.cpp`, `main.cpp` | Generic option classes and registry are available; production UCI loop exposes the engine's three original options directly. |
+| `UCI.IntegerOption`, `StringOption`, `UCIOption` | `uci_compat.hpp/.cpp`, `main.cpp` | Generic option classes and registry are available; production UCI loop exposes all four original options directly (`nnuefile`, `Threads`, `Hash`, `Move_Overhead`). |
 | `UCI.Tunable` | `uci_compat.hpp/.cpp` | Developer SPSA parameter declaration/print helper retained. |
 | `UCI.UCI` | `main.cpp` | UCI loop, commands, options, position/go parsing and output. |
 | `UCI.UCIListener` | `main.cpp` | Native `SearchInfo` reporting and final `bestmove` output. |

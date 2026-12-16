@@ -49,4 +49,4 @@ Host Release build, six perft reference cases, ASan/UBSan perft self-test, synth
 - Matched Java empty-move string representation (`nonenone`) for `Move.toString()`/`MoveList.toString()`; UCI bestmove continues to use `0000`.
 - Matched `loadFromSan` append semantics and `StringUtil.afterSequence` index/empty handling.
 - Added `PORT-COVERAGE.md`, mapping all 61 original production Java classes and explicitly listing language-level API/ABI differences.
-- Removed the stale public `Move_Overhead` option from native documentation; the 100 ms internal time-manager constant remains as in Java.
+- Restored the original Java `Move_Overhead` UCI option (default 100 ms, range 0–30000 ms) and wired its selected value into native search time management.
