@@ -66,14 +66,14 @@ void printInfo(const SearchInfo& info, const Board& root) {
     out(outLine.str());
 }
 
-SearchLimits parseGo(const std::vector<std::string>& t, Color side) {
+SearchLimits parseGo(const std::vector<std::string>& t, Color side, int moveOverheadMs) {
     SearchLimits l;
     // Java UCI initializes go with a deliberately very large clock unless
     // wtime/btime/movetime is supplied. Preserve that behavior (and its
     // TimeManager's Java-style narrowing semantics in Searcher::search).
     constexpr int64_t JAVA_UNTIMED_CLOCK_MS = 157680000000LL;
     l.wtime = l.btime = JAVA_UNTIMED_CLOCK_MS;
-    l.moveOverheadMs = 100; // Java TimeManager uses a private, non-UCI 100 ms option.
+    l.moveOverheadMs = std::clamp(moveOverheadMs, 0, 30000);
     for (size_t i = 1; i < t.size(); ++i) {
         auto number = [&](int64_t& v) {
             if (i + 1 < t.size()) {
@@ -416,6 +416,7 @@ int main(int argc, char** argv) {
     std::thread worker;
     int hashMb = 4;
     int requestedThreads = 1;
+    int moveOverheadMs = 100;
     const std::string defaultNnue = "embedded.nnue";
     std::string nnueFile = defaultNnue;
     std::vector<std::unique_ptr<Searcher>> searchers;
@@ -457,6 +458,7 @@ int main(int argc, char** argv) {
             out("option name nnuefile type string default embedded.nnue");
             out("option name Threads type spin default 1 min 1 max 1048576");
             out("option name Hash type spin default 4 min 1 max 32768");
+            out("option name Move_Overhead type spin default 100 min 0 max 30000");
             out("uciok");
         } else if (cmd == "isready") {
             out("readyok");
@@ -489,6 +491,8 @@ int main(int argc, char** argv) {
                 } else if (name == "Threads") {
                     requestedThreads = std::clamp(std::stoi(value), 1, 1048576);
                     rebuildSearchers();
+                } else if (name == "Move_Overhead") {
+                    moveOverheadMs = std::clamp(std::stoi(value), 0, 30000);
                 } else if (name == "nnuefile") {
                     nnueFile = value.empty() ? defaultNnue : value;
                     netOk = network.load(nnueFile == defaultNnue ? "" : nnueFile, netError);
@@ -517,7 +521,7 @@ int main(int argc, char** argv) {
         } else if (cmd == "go") {
             joinWorker();
             if (!netOk) { out("info string ERROR: NNUE network is required for search"); out("bestmove 0000"); continue; }
-            SearchLimits limits = parseGo(tok, board.side);
+            SearchLimits limits = parseGo(tok, board.side, moveOverheadMs);
             Board root = board;
             stop.store(false, std::memory_order_relaxed);
             totalNodes.store(0, std::memory_order_relaxed);
@@ -566,10 +570,12 @@ int main(int argc, char** argv) {
             out("option name nnuefile type string default embedded.nnue");
             out("option name Threads type spin default 1 min 1 max 1048576");
             out("option name Hash type spin default 4 min 1 max 32768");
+            out("option name Move_Overhead type spin default 100 min 0 max 30000");
         } else if (cmd == "showvalues") {
             out("nnuefile value " + nnueFile);
             out("Threads value " + std::to_string(requestedThreads));
             out("Hash value " + std::to_string(hashMb));
+            out("Move_Overhead value " + std::to_string(moveOverheadMs));
         }
     }
     joinWorker();
